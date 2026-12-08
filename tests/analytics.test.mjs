@@ -1,0 +1,26 @@
+const B = process.env.BASE || 'http://localhost:3700'; let f = 0;
+const ok = (n, c, x = '') => { console.log((c ? 'PASS ' : 'FAIL ') + n + (c ? '' : ' ' + x)); if (!c) f++; };
+const post = (p, b) => fetch(B + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(r => r.json());
+const adm = (await post('/api/auth/login', { phone: '01000000000', pin: '0000' })).token, usr = (await post('/api/auth/login', { phone: '01110000001', pin: '1234' })).token;
+const g = (p, t) => fetch(B + p, { headers: t ? { Authorization: 'Bearer ' + t } : {} });
+ok('anonymous refused', (await g('/api/admin/analytics')).status === 401);
+ok('non-admin refused', (await g('/api/admin/analytics', usr)).status === 403);
+const r = await g('/api/admin/analytics?days=30', adm); const j = await r.json();
+ok('30 daily points x3', r.status === 200 && j.new_listings.length === 30 && j.new_users.length === 30 && j.new_messages.length === 30);
+ok('funnel is non-increasing sanity', j.funnel.listings >= j.funnel.sold && j.funnel.listings >= j.funnel.with_chat);
+ok('no personal data in payload', !/phone|pin|name/i.test(JSON.stringify(j).replace(/by_governorate/g, '')));
+ok('days is clamped', (await (await g('/api/admin/analytics?days=99999', adm)).json()).days === 90 && (await (await g('/api/admin/analytics?days=abc', adm)).json()).days === 30);
+ok('sql in days is harmless', (await g("/api/admin/analytics?days=1;DROP TABLE users", adm)).status === 200);
+// moderation queue priority: open reports on the same target come first
+const mk = async (name) => (await post('/api/auth/register', { name, phone: '0125' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0'), pin: '135790' })).token;
+const cats = (await (await g('/api/meta')).json()).categories[0].id;
+const sl = (await post('/api/auth/login', { phone: '01110000001', pin: '1234' })).token;
+const mine = (await (await g('/api/my/listings', sl)).json()); const ids = (mine.listings || mine).map(x => x.id);
+const rp = async (tok, lid) => fetch(B + '/api/reports', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok }, body: JSON.stringify({ listing_id: lid, reason: 'spam' }) });
+const t1 = await mk('مبلغ1'), t2 = await mk('مبلغ2');
+await rp(t1, ids[1]); await rp(t1, ids[0]); await rp(t2, ids[0]);
+const rr = await (await g('/api/admin/reports', adm)).json();
+const open = rr.reports.filter(x => x.status === 'open');
+ok('reports carry open_count', open.every(x => typeof x.open_count === 'number'));
+ok('most-reported target comes first', open.length >= 3 && open[0].open_count >= open[open.length - 1].open_count && open[0].listing_id === ids[0], JSON.stringify(open.map(x => [x.listing_id, x.open_count])));
+process.exit(f ? 1 : 0);

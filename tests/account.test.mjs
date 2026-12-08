@@ -1,0 +1,20 @@
+// Round 10: own-data export and account deletion.
+const B = process.env.BASE || 'http://localhost:3700'; let f = 0;
+const ok = (n, c, x = '') => { console.log((c ? 'PASS ' : 'FAIL ') + n + (c ? '' : ' ' + x)); if (!c) f++; };
+const call = async (p, t, m = 'GET', b) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) }, body: b ? JSON.stringify(b) : undefined }); const tx = await r.text(); let j; try { j = JSON.parse(tx); } catch { j = null; } return { s: r.status, j, t: tx }; };
+const phone = '01255' + String(Date.now()).slice(-6);
+const reg = await call('/api/auth/register', null, 'POST', { name: 'مستخدم اختبار', phone, pin: '246810', governorate: 'القاهرة' });
+const tok = reg.j.token; ok('registered', !!tok, reg.t);
+const cat = (await call('/api/meta')).j.categories[0].id;
+const l = await call('/api/listings', tok, 'POST', { title: 'سلعة للمسح', price: 500, category_id: cat, condition: 'جيد', governorate: 'القاهرة', description: 'اختبار' });
+const ex = await call('/api/me/export', tok); ok('export works', ex.s === 200 && ex.j.listings.length === 1);
+ok('export has no pin/hash', !/"pin"|recovery_hash|reset_hash|s1:/.test(ex.t));
+ok('anonymous export refused', (await call('/api/me/export')).s === 401);
+ok('delete needs right pin', (await call('/api/me/delete', tok, 'POST', { pin: '000000' })).s === 403);
+ok('admin cannot self-delete', (await call('/api/me/delete', (await call('/api/auth/login', null, 'POST', { phone: '01000000000', pin: '0000' })).j.token, 'POST', { pin: '0000' })).s === 400);
+ok('delete works', (await call('/api/me/delete', tok, 'POST', { pin: '246810' })).s === 200);
+ok('old token dead', (await call('/api/me', tok)).s === 401);
+ok('cannot log in again', (await call('/api/auth/login', null, 'POST', { phone, pin: '246810' })).s >= 400);
+const pub = await call('/api/listings'); ok('listing no longer public', !(pub.j.listings || []).some(x => x.id === l.j.id));
+ok('phone is not kept', !JSON.stringify((await call('/api/users/' + reg.j.user.id + '/ratings')).j).includes(phone));
+process.exit(f ? 1 : 0);

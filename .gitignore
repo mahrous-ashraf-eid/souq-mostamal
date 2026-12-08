@@ -1,0 +1,34 @@
+node_modules/
+dist/
+data/
+web/node_modules/
+web/dist/
+*.log
+
+# added by the security pass
+# secrets
+.env
+.env.*
+!.env.example
+# dependencies and build output
+# databases and backups (never in git)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+backups/
+*.bak
+# demo credentials written by the apps
+demo-logins.txt
+# mobile/desktop signing material
+*.keystore
+*.jks
+*.apk
+*.aab
+# logs and editor noise
+.DS_Store
+Thumbs.db
+# local scratch
+tmp/
+.cache/
+uploads/

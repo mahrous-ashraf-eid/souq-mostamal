@@ -1,0 +1,29 @@
+{
+  "name": "souq-mostamal",
+  "version": "1.0.10",
+  "private": true,
+  "description": "سوق المستعمل — منصة تجريبية لبيع وشراء المستعمل في مصر (نسخة عرض)",
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "build:web": "npm --prefix web run build",
+    "seed": "node server/seed.js --force",
+    "test": "node test/with-server.cjs test/run.js",
+    "test:nolimit": "node test/with-server.cjs --no-ratelimit test/run.js",
+    "backup": "node scripts/backup.mjs",
+    "restore": "node scripts/restore.mjs",
+    "reset-pin": "node scripts/reset-pin.mjs",
+    "test:all": "node test/with-server.cjs test/run.js tests/recovery.test.mjs tests/redteam-souq.mjs tests/redteam-souq2.mjs tests/redteam-souq3.mjs tests/ratelimit-guard.test.mjs",
+    "test:ui": "node tests/ui-sweep.mjs && node tests/ui-recovery.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.4.1",
+    "compression": "^1.8.2",
+    "express": "^5.1.0",
+    "sharp": "^0.35.5"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^25.0.0"
+  }
+}
