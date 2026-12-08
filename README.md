@@ -11,6 +11,14 @@ Every account, listing, message, offer, rating and image in the app is generated
 - `mobile/` — Capacitor shell that wraps the same web build.
 - `test/`, `tests/` — API and UI test suites (see Tests).
 
+## Brand
+
+The interface uses the client's official identity: navy `#132740`, gold `#E6B048`, white cards `#FFFFFF` on a cream background `#FCF9F2`, and Noto Kufi Arabic for all text.
+
+- The font ships inside the repo (`web/public/fonts/`, woff2 + `fonts.css`) and is served locally. No CDN; the CSP allows `font-src 'self'` only.
+- `web/public/brand/logo.png` is the header logo, `web/public/brand/icon.png` the favicon and PWA icon.
+- Full palette, dark-mode values and asset paths: `docs/brand.md`.
+
 ## Run locally
 
 ```bash

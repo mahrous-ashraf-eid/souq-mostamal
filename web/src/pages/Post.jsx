@@ -167,7 +167,7 @@ export default function Post({ id }) {
           <>
             <div className="field">
               <label>{t('post.category')}</label>
-              <div className="cat-row" style={{ padding: 0, flexWrap: 'wrap', overflow: 'visible' }}>
+              <div className="cat-row" style={{ padding: 0, display: 'flex', flexWrap: 'wrap', overflow: 'visible' }}>
                 {meta.categories.map(c => (
                   <button key={c.id} type="button"
                     className={'cat-chip' + (Number(form.category_id) === c.id ? ' active' : '')}

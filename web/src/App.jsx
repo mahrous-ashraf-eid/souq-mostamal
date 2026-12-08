@@ -194,10 +194,9 @@ function Shell() {
   return (
     <MetaCtx.Provider value={meta}>
       <UserCtx.Provider value={{ user, refreshUser }}>
-        {(!meta || meta.demo_data?.present) && <div className="demo-ribbon">{t('ribbon')}</div>}
         <nav className="topnav">
           <div className="container topnav-inner">
-            <a className="brand" href="#/"><span className="brand-mark" aria-hidden="true">{(meta?.store_name || t('nav.brand')).charAt(0)}</span>{meta?.store_name || t('nav.brand')} {(!meta || meta.demo_data?.present) && <small>DEMO</small>}</a>
+            <a className="brand" href="#/"><img className="brand-logo" src="/brand/logo.png" alt={meta?.store_name || t('nav.brand')} />{meta?.store_name || t('nav.brand')}</a>
             <button className="menu-btn" aria-label={t('nav.menu')} aria-expanded={menuOpen} onClick={() => setMenuOpen(o => !o)}>{menuOpen ? '✕' : '☰'}</button>
             <div className={'nav-links' + (menuOpen ? ' open' : '')}>
               <a href="#/browse" className={page === 'browse' ? 'active' : ''}>{t('nav.browse')}</a>
