@@ -16,6 +16,8 @@ web/dist/
 *.db-wal
 *.db-shm
 *.sqlite
+# the upgrade test runs against this committed snapshot (docs/migrations.md)
+!tests/fixtures/*.sqlite
 backups/
 *.bak
 # demo credentials written by the apps
@@ -32,3 +34,13 @@ Thumbs.db
 tmp/
 .cache/
 uploads/
+
+# test reports and coverage (produced by npm run test:ci)
+reports/
+coverage/
+
+# the Expo app (mobile/rn) has its own project inside the repo
+mobile/rn/node_modules/
+mobile/rn/.expo/
+mobile/rn/dist/
+mobile/rn/expo-env.d.ts

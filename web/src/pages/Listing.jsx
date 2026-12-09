@@ -30,7 +30,9 @@ export default function Listing({ id }) {
   const [stars, setStars] = useState(5);
   const [rateComment, setRateComment] = useState('');
 
-  const load = () => api(`/api/listings/${id}`).then(setD).catch(() => setD({ error: true }));
+  // A failed request is not a missing listing: offline, or the server is down, and the page must say
+  // so and offer a retry instead of telling the person their ad was deleted.
+  const load = () => api(`/api/listings/${id}`).then(setD).catch((e) => setD({ error: true, offline: !e || e.offline || e.status >= 500 }));
   useEffect(() => { setD(null); setImg(0); load(); }, [id]);
 
   // recently viewed rail (local only, no account needed)
@@ -45,6 +47,12 @@ export default function Listing({ id }) {
   }, [d?.id]);
 
   if (d === null) return <Spinner />;
+  if (d.error && d.offline) return (
+    <div className="container"><div className="empty" role="alert">
+      <div className="big">📶</div><p>{t('net.offlineRetry')}</p>
+      <button className="btn btn-primary" onClick={() => { setD(null); load(); }}>{t('net.retry')}</button>
+    </div></div>
+  );
   if (d.error) return <div className="container"><div className="empty"><div className="big">😕</div><p>{t('ld.notfound')}</p></div></div>;
 
   const mine = user && user.id === d.seller?.id;
@@ -56,7 +64,11 @@ export default function Listing({ id }) {
     try {
       const r = await api(`/api/listings/${d.id}/chat`, { method: 'POST' });
       nav(`/chat/${r.conversation_id}`);
-    } catch (e) { toast(e.data?.error || t('ld.err'), true); }
+    } catch (e) {
+      // the ad was deleted while this page was open: say it in Arabic and stop pretending
+      if (e?.status === 404) { toast(t('ld.gone'), true); nav('/browse'); return; }
+      toast(e.data?.error || t('ld.err'), true);
+    }
   };
 
   const sendOffer = async () => {
@@ -245,7 +257,7 @@ export default function Listing({ id }) {
               <div className="action-row">
                 {d.status === 'active' && <button className="btn btn-primary" onClick={markSold}>{t('ld.markSold')}</button>}
                 <a className="btn btn-outline" href={`#/post/${d.id}`}>{t('ld.edit')}</a>
-                {d.status === 'active' && !d.featured && <button className="btn btn-accent" onClick={feature}>{t('ld.feature')} <span className="demo-tag">{t('ld.demo')}</span></button>}
+                {d.status === 'active' && !d.featured && d.listing_type !== 'donate' && <button className="btn btn-accent" onClick={feature}>{t('ld.feature')} <span className="demo-tag">{t('ld.demo')}</span></button>}
               </div>
             )}
             {!mine && user && d.can_rate && (

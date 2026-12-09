@@ -3,12 +3,36 @@ import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import db, { hashToken, ROOT, UPLOADS_DIR, CHAT_MEDIA_DIR, getSetting, setSetting, notify, scanScam, scanChat, hashPin, verifyPin } from './db.js';
+import db, { hashToken, ROOT, UPLOADS_DIR, CHAT_MEDIA_DIR, getSetting, setSetting, notify, NOTIFY_GROUPS, scanScam, scanChat, hashPin, verifyPin } from './db.js';
 import { seed, GOVERNORATES, CATEGORIES, CONDITIONS } from './seed.js';
 import { demoData } from './demo-guard.js';
 import { meiliEnabled, searchIds } from './search/meili.js';
 import { buildLexicon, expand, asciiDigits, closest } from './search/lexicon.js';
-import { saveDataUrlImage, sanitizeDataUrl, sanitizeImageList, uploadRateOk } from './svg.js';
+import { saveDataUrlImage, saveImageBuffer, sanitizeDataUrl, sanitizeImageList, uploadRateOk } from './svg.js';
+import busboy from 'busboy';
+import { smsConfigured, sendResetCode } from './sms.js';
+import { messenger } from './messaging.js';
+import { createDbSpendStore } from './spend-store.js';
+import { generateSecret, verify as verifyTotp, otpauthUrl } from './totp.js';
+
+// the spend counters are rows in the database, so a restart does not reset the ceiling
+messenger.wallet.useStore(createDbSpendStore(db));
+
+// The last code that left the server, and anything the wallet wants an owner to see. Kept small on
+// purpose: the counters live in messaging.js, this is just the window onto them.
+let lastCodeSend = null;
+function noteSend(sent) {
+  lastCodeSend = {
+    at: new Date().toISOString(), delivered: !!sent.delivered, channel: sent.channel || null,
+    fallback: !!sent.fallback, channel_broken: sent.channelBroken || null,
+    tried: (sent.tried || []).map((t) => ({ channel: t.channel, kind: t.kind || (t.skipped ? 'skipped' : null) })),
+  };
+  if (sent.channelBroken) console.warn(`[messaging] the ${sent.channelBroken === 'billing' ? 'WhatsApp billing' : sent.channelBroken} path failed; codes are on SMS`);
+  return sent;
+}
+import { addClient, removeClient, replay, frameOf, publish, clientCount } from './events.js';
+import { setDeviceResolver, pushConfigured } from './push.js';
+import { guard as prodGuard } from '../security/prod-guard.mjs';
 
 // Test-only escape hatch: SOUQ_TEST_NO_RATELIMIT=1 disables every rate limit below,
 // and only when the isolated test harness also set SOUQ_TEST_HARNESS=1 (test/with-server.cjs).
@@ -42,19 +66,50 @@ if (REAL_RUN) {
   }
 }
 
+// P0 fix: the production guard was written but never called. It runs here — after the demo-data
+// refusal above and before any route is mounted — so a production boot stops on missing or demo
+// admin credentials instead of serving traffic with them.
+prodGuard([
+  { name: 'SOUQ_ADMIN_PHONE', minLength: 11, why: 'set the first admin phone before production.' },
+  { name: 'SOUQ_ADMIN_PIN', minLength: 6, why: 'the first admin PIN must not be a demo value.' },
+]);
+
 const PAGE_SIZE = 24;
 const RENT_PERIODS = ['day', 'week', 'month'];
 // M74: symbolic-price donation listings (dignity: the receiver pays a token amount, it is not charity)
-const DONATE_MAX = 100;
+// Every threshold is an env knob so the policy can move without a code change (and so tests can drive it).
+const envNumber = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+};
+const DONATE_MAX = envNumber('SOUQ_DONATE_MAX', 100);                     // absolute ceiling in EGP
+const DONATE_MARKET_RATIO = envNumber('SOUQ_DONATE_MARKET_RATIO', 0.1);    // ...and at most 10% of the category median
+const DONATE_MARKET_SAMPLE = envNumber('SOUQ_DONATE_MARKET_SAMPLE', 5);   // only compare once the category has this many priced listings
+const DONATE_MARKET_MIN_MEDIAN = envNumber('SOUQ_DONATE_MARKET_MIN_MEDIAN', 500); // ...and only where 10% is still real money
+const DONATE_MIN_AGE_DAYS = envNumber('SOUQ_DONATE_MIN_AGE_DAYS', 3);     // account age before a symbolic listing is allowed
+// read per request, not once at boot: an admin can move the policy from the settings screen without a
+// restart (the env value stays the floor when no setting was ever written)
+function donateMinAgeDays() {
+  const raw = getSetting('donate_min_age_days', '');
+  if (raw !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  return envNumber('SOUQ_DONATE_MIN_AGE_DAYS', DONATE_MIN_AGE_DAYS);
+}
+const DONATE_ACTIVE_CAP = envNumber('SOUQ_DONATE_ACTIVE_CAP', 3);         // live symbolic listings per user
 const app = express();
 app.disable('x-powered-by');
-app.use(compression());
+app.use(compression({
+  // the live channel is a stream: compressing it buffers events until the socket closes
+  filter: (req, res) => (String(res.getHeader('Content-Type') || '').startsWith('text/event-stream') ? false : compression.filter(req, res)),
+}));
 // SOUQ_TRUST_PROXY=1 behind one reverse proxy, so req.ip is the real client. A number is a hop count; Express treats the STRING "1" as an
 // address list, which silently never trusted the proxy header. Numbers become real numbers, 'true' is refused (it trusts spoofed headers).
 { const tp = process.env.SOUQ_TRUST_PROXY; app.set('trust proxy', tp && /^\d+$/.test(tp) ? Number(tp) : tp && tp !== 'true' ? tp : false); }
 app.disable('x-powered-by');
 // Body size: small by default (an anonymous 20 MB JSON body is a cheap way to eat memory); only listing create/edit carry photos.
-const jsonSmall = express.json({ limit: '200kb' }), jsonBig = express.json({ limit: '20mb' });
+const keepRaw = (req, _res, buf) => { if (req.path === '/api/whatsapp/webhook') req.rawBody = Buffer.from(buf); };
+const jsonSmall = express.json({ limit: '200kb', verify: keepRaw }), jsonBig = express.json({ limit: '20mb', verify: keepRaw });
 app.use((req, res, next) => ((req.method === 'POST' && req.path === '/api/listings') || (req.method === 'PUT' && /^\/api\/listings\/\d+$/.test(req.path)) ? jsonBig : jsonSmall)(req, res, next));
 // Strip bidi-override and zero-width characters from every string a client sends (name/title spoofing).
 const SPOOF_RE = /[\u200b\u200c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\u0000]/g;
@@ -65,6 +120,29 @@ function stripSpoof(v, d = 0) {
   return v;
 }
 app.use((req, res, next) => { if (req.body && typeof req.body === 'object') stripSpoof(req.body); next(); });
+
+// P0 fix: one global per-IP ceiling across /api, on top of the per-action limits further down.
+// The per-action limits stop abuse of a single endpoint; nothing stopped a client from walking
+// every endpoint. The web app polls chat every 5s and notifications every 20s, which stays far
+// under the default 600 requests/minute; tune with SOUQ_API_LIMIT / SOUQ_API_WINDOW_MS.
+const API_WINDOW_MS = Number(process.env.SOUQ_API_WINDOW_MS) || 60000;
+const API_MAX = Number(process.env.SOUQ_API_LIMIT) || 600;
+const apiHits = new Map();
+function apiRateLimit(req, res, next) {
+  if (RL_OFF || !req.path.startsWith('/api/')) return next();
+  const now = Date.now();
+  const key = req.ip || 'anon';
+  let r = apiHits.get(key);
+  if (!r || r.reset <= now) { r = { count: 0, reset: now + API_WINDOW_MS }; apiHits.set(key, r); }
+  r.count += 1;
+  if (r.count > API_MAX) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((r.reset - now) / 1000))));
+    return res.status(429).json({ error: 'rate limited', retry: 'استنى دقيقة وجرّب تاني' });
+  }
+  return next();
+}
+setInterval(() => { const t = Date.now(); for (const [k, v] of apiHits) if (v.reset <= t) apiHits.delete(k); }, 60000).unref();
+app.use(apiRateLimit);
 
 // security headers on every response
 app.use((req, res, next) => {
@@ -127,7 +205,7 @@ function listingImages(id) {
 }
 
 function sellerSummary(userId) {
-  const u = db.prepare('SELECT id,name,governorate,created_at,deals_completed,last_seen,hide_activity,verified FROM users WHERE id=?').get(userId);
+  const u = db.prepare('SELECT id,name,governorate,avatar,created_at,deals_completed,last_seen,hide_activity,verified FROM users WHERE id=?').get(userId);
   if (!u) return null;
   const agg = db.prepare('SELECT COUNT(*) c, AVG(stars) a FROM ratings WHERE ratee_id=?').get(userId);
   const active = db.prepare("SELECT COUNT(*) c FROM listings WHERE user_id=? AND status='active'").get(userId).c;
@@ -149,7 +227,7 @@ function sellerSummary(userId) {
   return {
     response_mins,
     response_bucket: response_mins === null ? null : response_mins < 60 ? 'fast' : response_mins < 1440 ? 'hours' : 'slow',
-    id: u.id, name: u.name, governorate: u.governorate,
+    id: u.id, name: u.name, governorate: u.governorate, avatar: u.avatar || '',
     member_since: u.created_at, deals_completed: u.deals_completed,
     // bucketed activity, never a precise timestamp, and omitted when the user hides it
     activity: u.hide_activity || !u.last_seen ? null
@@ -213,6 +291,32 @@ export function housekeeping() {
   return { sessions: s, terms: t };
 }
 setTimeout(() => { try { housekeeping(); } catch { } }, Number(process.env.SOUQ_HOUSEKEEP_FIRST_MS) || 60000).unref(); setInterval(() => { try { housekeeping(); } catch { } }, 24 * 3600 * 1000).unref();
+
+// One place that decides whether a 4-digit code is right, so the OTP login path and the PIN sign-up
+// path can never drift apart. Returns { ok } or { ok:false, status, error }.
+function verifyOtpCode(phone, code) {
+  const row = db.prepare('SELECT code_hash, expires_at, attempts FROM login_otps WHERE phone=?').get(phone);
+  if (!row) { verifyPin(String(code), DUMMY_PIN_HASH); return { ok: false, status: 400, error: 'wrong code' }; }
+  if (row.expires_at < Date.now()) {
+    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    verifyPin(String(code), DUMMY_PIN_HASH);
+    return { ok: false, status: 410, error: 'code expired, ask for a new one' };
+  }
+  if (row.attempts >= OTP_MAX_ATTEMPTS) {
+    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    verifyPin(String(code), DUMMY_PIN_HASH);
+    return { ok: false, status: 429, error: 'too many attempts, ask for a new code' };
+  }
+  if (!/^\d{4}$/.test(String(code)) || !verifyPin(String(code), row.code_hash)) {
+    db.prepare('UPDATE login_otps SET attempts=attempts+1 WHERE phone=?').run(phone);
+    if (row.attempts + 1 >= OTP_MAX_ATTEMPTS) db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    return { ok: false, status: 400, error: 'wrong code' };
+  }
+  // single use: the row goes before anything else can fail
+  db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+  return { ok: true };
+}
+
 app.post('/api/auth/register', (req, res) => {
   // sign-up spam: at most SOUQ_SIGNUP_LIMIT (default 8) new accounts per address per hour
   const hits = (signupHits.get(req.ip) || 0) + 1; signupHits.set(req.ip, hits);
@@ -226,13 +330,21 @@ app.post('/api/auth/register', (req, res) => {
   if (!/^\d{6}$/.test(pin)) return res.status(400).json({ error: 'pin must be 6 digits' });
   if (/^(\d)\1{5}$/.test(pin) || pin === '123456' || pin === '654321') return res.status(400).json({ error: 'pin too easy to guess' });
   if (governorate && !GOVERNORATES.includes(governorate)) return res.status(400).json({ error: 'unknown governorate' });
+  // A phone number is the account identity, so signing up with one is a claim of ownership and has to
+  // be proven before the account exists. The code comes from POST /api/auth/otp/start, exactly like
+  // sign-in: same 10-minute life, same 5 attempts, same single use.
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : String(req.body?.code ?? '');
+  if (!/^\d{4}$/.test(code)) {
+    return res.status(400).json({ error: 'a code is required to prove the phone is yours', next: 'POST /api/auth/otp/start', fields: ['phone', 'code'] });
+  }
+  const proof = verifyOtpCode(phone, code);
+  if (!proof.ok) return res.status(proof.status).json({ error: proof.error });
   try {
     const id = db.prepare('INSERT INTO users(name,phone,pin,governorate) VALUES (?,?,?,?)').run(cleanName.slice(0, 60), phone, hashPin(pin), governorate || '').lastInsertRowid;
-    const token = crypto.randomBytes(24).toString('hex');
-    db.prepare('INSERT INTO sessions(token,user_id) VALUES (?,?)').run(hashToken(token), id);
+    const issued = issueSession(id, req.body?.device_id);
     const recovery_code = newRecoveryCode();
     db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(hashPin(normRC(recovery_code)), id);
-    res.status(201).json({ token, user: sellerSummary(id), recovery_code });
+    res.status(201).json({ ...issued, user: sellerSummary(id), recovery_code });
   } catch (e) {
     if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'phone already registered' });
     throw e;
@@ -245,7 +357,7 @@ setInterval(() => { const t = Date.now(); for (const [k, v] of loginFails) if (v
 
 // per-phone lockout (any IP): 10 wrong PINs in 15 minutes locks that phone for 15 minutes
 // Stored in the database so a restart does not wipe the lockout (a plain Map reset on every restart).
-db.exec('CREATE TABLE IF NOT EXISTS login_locks (phone TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL)');
+// login_locks table lives in db.js with the rest of the schema.
 const phoneFails = {
   get(phone) { const r = db.prepare('SELECT count, reset_at AS reset FROM login_locks WHERE phone=?').get(phone); return r && r.reset > Date.now() ? r : undefined; },
   set(phone, v) { db.prepare('INSERT INTO login_locks(phone,count,reset_at) VALUES (?,?,?) ON CONFLICT(phone) DO UPDATE SET count=excluded.count, reset_at=excluded.reset_at').run(phone, v.count, v.reset); },
@@ -276,9 +388,195 @@ app.post('/api/auth/login', (req, res) => {
   }
   loginFails.delete(key); phoneFails.delete(phone);
   if (!u.pin.startsWith('s1:')) db.prepare('UPDATE users SET pin=? WHERE id=?').run(hashPin(pin), u.id);
-  const token = crypto.randomBytes(24).toString('hex');
-  db.prepare('INSERT INTO sessions(token,user_id) VALUES (?,?)').run(hashToken(token), u.id);
-  res.json({ token, user: { ...sellerSummary(u.id), is_admin: !!u.is_admin } });
+  // an admin who enrolled a second factor gets a challenge, not a session
+  if (u.is_admin && u.totp_enabled_at) return res.json(issueAdminChallenge(u.id, req.body?.device_id));
+  const issued = issueSession(u.id, req.body?.device_id);
+  res.json({ ...issued, user: { ...sellerSummary(u.id), is_admin: !!u.is_admin } });
+});
+
+// ---------- admin two-factor ----------
+// A PIN alone is not enough for an account that can suspend users and move listings. The second
+// factor is a TOTP code (any authenticator app); the challenge below lives five minutes and dies
+// after five wrong codes.
+const TOTP_WINDOW = Number(process.env.SOUQ_TOTP_WINDOW || 1);   // steps of drift accepted each way
+const adminChallenges = new Map();
+setInterval(() => { const t = Date.now(); for (const [k, v] of adminChallenges) if (v.exp < t) adminChallenges.delete(k); }, 60000).unref();
+
+function issueAdminChallenge(userId, deviceId) {
+  const challenge = crypto.randomBytes(18).toString('hex');
+  adminChallenges.set(challenge, { userId, deviceId, exp: Date.now() + 5 * 60000, fails: 0 });
+  return { two_factor_required: true, challenge, expires_in_seconds: 300 };
+}
+
+app.post('/api/auth/2fa', (req, res) => {
+  const key = String(req.body?.challenge || '');
+  const c = adminChallenges.get(key);
+  if (!c || c.exp < Date.now()) return res.status(401).json({ error: 'challenge expired, sign in again' });
+  const u = db.prepare('SELECT * FROM users WHERE id=?').get(c.userId);
+  const v = verifyTotp(u && u.totp_secret, req.body?.code, { lastStep: (u && u.totp_last_step) || 0, window: TOTP_WINDOW });
+  if (!v.ok) {
+    c.fails += 1;
+    if (c.fails >= 5) adminChallenges.delete(key);
+    return res.status(401).json({ error: 'wrong code' });
+  }
+  adminChallenges.delete(key);
+  db.prepare('UPDATE users SET totp_last_step=? WHERE id=?').run(v.step, u.id);
+  const issued = issueSession(u.id, c.deviceId);
+  res.json({ ...issued, user: { ...sellerSummary(u.id), is_admin: !!u.is_admin } });
+});
+
+app.post('/api/admin/2fa/setup', auth, adminOnly, (req, res) => {
+  const secret = generateSecret();
+  db.prepare('UPDATE users SET totp_secret=?, totp_enabled_at=NULL, totp_last_step=0 WHERE id=?').run(secret, req.user.id);
+  res.json({ secret, otpauth_url: otpauthUrl(secret, req.user.phone || String(req.user.id)), note: 'أضف السر في تطبيق المصادقة، وبعدها أكّد بكود واحد' });
+});
+
+app.post('/api/admin/2fa/enable', auth, adminOnly, (req, res) => {
+  const u = db.prepare('SELECT totp_secret FROM users WHERE id=?').get(req.user.id);
+  if (!u || !u.totp_secret) return res.status(400).json({ error: 'start the setup first', next: 'POST /api/admin/2fa/setup' });
+  const v = verifyTotp(u.totp_secret, req.body?.code);
+  if (!v.ok) return res.status(400).json({ error: 'wrong code' });
+  db.prepare('UPDATE users SET totp_enabled_at=?, totp_last_step=? WHERE id=?').run(Date.now(), v.step, req.user.id);
+  // Enrolling only protects future sign-ins if the sessions already open die with it. The session
+  // that may be the reason for enrolling is exactly the one we cannot trust any more.
+  const killed = db.prepare('DELETE FROM sessions WHERE user_id=?').run(req.user.id).changes;
+  const revoked = db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').run(Date.now(), req.user.id).changes;
+  res.json({ ok: true, two_factor: true, sessions_closed: killed, refresh_tokens_revoked: revoked, next: 'sign in again with your code' });
+});
+
+app.post('/api/admin/2fa/disable', auth, adminOnly, (req, res) => {
+  const u = db.prepare('SELECT totp_secret, totp_enabled_at, totp_last_step FROM users WHERE id=?').get(req.user.id);
+  if (!u || !u.totp_enabled_at) return res.status(400).json({ error: 'two-factor is not enabled' });
+  const v = verifyTotp(u.totp_secret, req.body?.code, { lastStep: u.totp_last_step || 0, window: TOTP_WINDOW });
+  if (!v.ok) return res.status(400).json({ error: 'wrong code' });
+  db.prepare('UPDATE users SET totp_secret=NULL, totp_enabled_at=NULL, totp_last_step=0 WHERE id=?').run(req.user.id);
+  res.json({ ok: true, two_factor: false });
+});
+
+// ---------- phone + 4-digit code sign-in (mobile app) ----------
+// Additive to PIN login: /api/auth/login, the web and /api/me/verify are untouched.
+// Same code machinery as phone verification (scrypt hash, 10-minute life, single use),
+// except a correct code issues a session, so a new phone number becomes an account.
+// login_otps table lives in db.js with the rest of the schema.
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_PER_WINDOW = 3;   // codes per phone per 10 minutes
+const OTP_MAX_ATTEMPTS = 5;     // wrong guesses on one code, then the code is dead
+const otpStarts = new Map();    // phone -> {count, reset}
+const otpFails = new Map();     // phone|ip -> {count, reset}
+setInterval(() => {
+  const t = Date.now();
+  for (const [k, v] of otpStarts) if (v.reset < t) otpStarts.delete(k);
+  for (const [k, v] of otpFails) if (v.reset < t) otpFails.delete(k);
+}, 60000).unref();
+setInterval(() => { try { db.prepare('DELETE FROM login_otps WHERE expires_at < ?').run(Date.now()); } catch { } }, 60000).unref();
+
+// Per-IP ceiling on starting codes: the per-phone limit stops one number being hammered, but without
+// this a caller walks through thousands of numbers and burns the message balance.
+const OTP_IP_MAX = Number(process.env.SOUQ_OTP_IP_MAX || 20);   // starts per IP per hour
+const OTP_IP_WINDOW_MS = Number(process.env.SOUQ_OTP_IP_WINDOW_MS || 3600000);
+const otpIpStarts = new Map();  // ip -> {count, reset}
+setInterval(() => {
+  const t = Date.now();
+  for (const [k, v] of otpIpStarts) if (v.reset < t) otpIpStarts.delete(k);
+}, 60000).unref();
+
+app.post('/api/auth/otp/start', async (req, res) => {
+  const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+  if (!/^01\d{9}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
+  const ipKey = req.ip || 'anon';
+  const ipGate = otpIpStarts.get(ipKey) || { count: 0, reset: Date.now() + OTP_IP_WINDOW_MS };
+  if (ipGate.reset < Date.now()) { ipGate.count = 0; ipGate.reset = Date.now() + OTP_IP_WINDOW_MS; }
+  if (!RL_OFF && ipGate.count >= OTP_IP_MAX) return res.status(429).json({ error: 'too many codes from this connection, try again later', retry: 'ساعة' });
+  const gate = otpStarts.get(phone) || { count: 0, reset: Date.now() + OTP_TTL_MS };
+  if (gate.reset < Date.now()) { gate.count = 0; gate.reset = Date.now() + OTP_TTL_MS; }
+  if (!RL_OFF && gate.count >= OTP_MAX_PER_WINDOW) return res.status(429).json({ error: 'too many codes, try again later', retry: '١٠ دقايق' });
+  gate.count += 1; otpStarts.set(phone, gate);
+  ipGate.count += 1; otpIpStarts.set(ipKey, ipGate);
+  const code = String(crypto.randomInt(1000, 10000));
+  const now = Date.now();
+  // stored for every phone, registered or not, so the response and the work done are identical:
+  // that is what stops the endpoint from telling a caller which numbers already have accounts.
+  db.prepare(`INSERT INTO login_otps(phone,code_hash,expires_at,attempts,created_at) VALUES (?,?,?,0,?)
+    ON CONFLICT(phone) DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at, attempts=0, created_at=excluded.created_at`)
+    .run(phone, hashPin(code), now + OTP_TTL_MS, now);
+  // WhatsApp first, SMS as the automatic fallback (server/messaging.js). The response says
+  // which channel actually carried the code, so nothing claims a send that never happened.
+  // if WhatsApp accepts the code but never confirms delivery, the code goes out again by SMS
+  const sent = noteSend(await messenger.sendCode(phone, code, {
+    onUnconfirmed: async ({ phone: to, code: again, messageId }) => {
+      const row = db.prepare('SELECT status FROM wa_messages WHERE message_id=?').get(messageId);
+      if (row && (row.status === 'delivered' || row.status === 'read')) return;
+      const smsOk = await messenger.sendSmsOnly(to, again);
+      db.prepare('UPDATE wa_messages SET status=?, status_at=? WHERE message_id=?')
+        .run(smsOk ? 'fallback_sms' : 'fallback_failed', Date.now(), messageId);
+    },
+  }));
+  if (sent.messageId) {
+    db.prepare(`INSERT INTO wa_messages(message_id, phone, status, created_at) VALUES (?,?,?,?)
+      ON CONFLICT(message_id) DO UPDATE SET status=excluded.status`)
+      .run(sent.messageId, phone, 'sent', Date.now());
+  }
+  const delivered = sent.delivered;
+  // the code itself never comes back unless this is the local demo
+  // (SOUQ_DEMO_CODES=0 or NODE_ENV=production turns even that off).
+  res.json({
+    ok: true, delivered, channel: sent.channel || messenger.preferred, fallback: sent.fallback,
+    expires_in_seconds: OTP_TTL_MS / 1000,
+    ...(demoCodes() ? { demo: true, demo_code: code } : {}),
+  });
+});
+
+app.post('/api/auth/otp/confirm', (req, res) => {
+  const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : String(req.body?.code ?? '');
+  if (!/^01\d{9}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
+  const key = `${phone}|${req.ip}`;
+  const rec = otpFails.get(key);
+  if (!RL_OFF && rec && rec.count >= 5 && rec.reset > Date.now()) {
+    return res.status(429).json({ error: 'too many attempts, try again in a minute' });
+  }
+  const bad = () => {
+    const r = otpFails.get(key) || { count: 0, reset: Date.now() + 60000 };
+    r.count += 1; otpFails.set(key, r);
+    return res.status(400).json({ error: 'wrong code' });
+  };
+  const row = db.prepare('SELECT code_hash, expires_at, attempts FROM login_otps WHERE phone=?').get(phone);
+  // no pending code for this phone: still burn one scrypt so the timing says nothing
+  if (!row) { verifyPin(code, DUMMY_PIN_HASH); return bad(); }
+  if (row.expires_at < Date.now()) {
+    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    verifyPin(code, DUMMY_PIN_HASH);
+    return res.status(410).json({ error: 'code expired, ask for a new one' });
+  }
+  if (row.attempts >= OTP_MAX_ATTEMPTS) {
+    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    verifyPin(code, DUMMY_PIN_HASH);
+    return res.status(429).json({ error: 'too many attempts, ask for a new code' });
+  }
+  if (!/^\d{4}$/.test(code) || !verifyPin(code, row.code_hash)) {
+    db.prepare('UPDATE login_otps SET attempts=attempts+1 WHERE phone=?').run(phone);
+    // the last allowed miss kills the code outright, so a row never lingers in a guessable state
+    if (row.attempts + 1 >= OTP_MAX_ATTEMPTS) db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+    return bad();
+  }
+  // single use: the row goes before anything else can fail
+  db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+  otpFails.delete(key);
+  let u = db.prepare('SELECT * FROM users WHERE phone=?').get(phone);
+  if (!u) {
+    // a phone that proves itself gets an account with no usable PIN and no name yet:
+    // the random PIN keeps PIN login closed until the owner sets one, the app asks for the name.
+    const info = db.prepare('INSERT INTO users(name,phone,pin) VALUES (?,?,?)')
+      .run('', phone, hashPin(crypto.randomBytes(16).toString('hex')));
+    u = db.prepare('SELECT * FROM users WHERE id=?').get(info.lastInsertRowid);
+  }
+  // the code just proved the phone belongs to whoever is signing in
+  db.prepare('UPDATE users SET verified=1, verify_code=NULL, verify_expires=NULL, verify_attempts=0 WHERE id=?').run(u.id);
+  // an admin with a second factor does not get a session from a code alone either
+  if (u.is_admin && u.totp_enabled_at) return res.json(issueAdminChallenge(u.id, req.body?.device_id));
+  const issued = issueSession(u.id, req.body?.device_id);
+  // exactly the shape /api/auth/login returns, new account or old
+  res.json({ ...issued, user: { ...sellerSummary(u.id), is_admin: !!u.is_admin } });
 });
 
 // optional daily backup while the server runs: SOUQ_AUTO_BACKUP=1 (keeps 14, in data/backups)
@@ -296,8 +594,12 @@ if (process.env.SOUQ_AUTO_BACKUP === '1') {
 const RC_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 function newRecoveryCode() { let s = ''; for (let i = 0; i < 12; i++) s += RC_ALPHABET[crypto.randomInt(RC_ALPHABET.length)]; return s.replace(/(.{4})(?=.)/g, '$1-'); }
 const normRC = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-const demoCodes = () => process.env.SOUQ_DEMO_CODES !== '0' && process.env.NODE_ENV !== 'production';
-function sendResetCode(/* phone, code */) { /* SMS provider goes here; none configured in the demo */ }
+// Demo codes are OFF unless the environment turns them on explicitly (SOUQ_DEMO_CODES=1).
+// The old default was the other way round, which meant every deployment returned the code in the
+// API response: anyone could sign in as anyone by asking for a code on their phone number.
+const demoCodes = () => process.env.SOUQ_DEMO_CODES === '1' && process.env.NODE_ENV !== 'production';
+// The SMS provider lives in server/sms.js: one HTTP adapter, configured by env, and every send
+// reports whether it actually left the server. No provider means no code and no false "ok".
 const recoverFails = new Map();
 setInterval(() => { const t = Date.now(); for (const [k, v] of recoverFails) if (v.reset < t) recoverFails.delete(k); }, 60000).unref();
 function recoverThrottle(req, phone, kind) {
@@ -320,16 +622,21 @@ function finishPinReset(userId, pin) {
   db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
   notify(userId, 'security', 'تم تغيير الرقم السري', 'لو مش إنت اللي غيّرته، استخدم كود الاسترجاع فورًا أو كلّم الدعم.');
 }
-app.post('/api/auth/recover/start', (req, res) => {
+app.post('/api/auth/recover/start', async (req, res) => {
   const phone = req.body?.phone;
   if (typeof phone !== 'string' || !/^\d{11}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
   if (!RL_OFF && !recoverThrottle(req, phone, 'start')) return res.status(429).json({ error: 'too many attempts, try again later' });
+  // P0 fix: no SMS provider means no code. Answer honestly (same shape for every phone, so it
+  // still never reveals whether an account exists) instead of "ok" for a message nobody sent.
+  if (!smsConfigured() && !demoCodes()) {
+    return res.status(503).json({ error: 'sms_not_configured', note: 'استرجاع الحساب مش متاح دلوقتي. جرّب كود الاسترجاع، أو كلّم الدعم.' });
+  }
   const code = String(crypto.randomInt(100000, 1000000));
   const u = db.prepare('SELECT id,is_admin FROM users WHERE phone=?').get(phone);
   let sent = false;
   if (u && !u.is_admin) {
     db.prepare('UPDATE users SET reset_hash=?, reset_expires=?, reset_attempts=0 WHERE id=?').run(hashPin(code), Date.now() + 10 * 60000, u.id);
-    sendResetCode(phone, code); sent = true;
+    await sendResetCode(phone, code); sent = true;
   }
   // identical shape for every phone, so the answer never reveals whether an account exists
   res.json({ ok: true, expires_in_minutes: 10, ...(demoCodes() ? { demo: true, demo_code: code } : {}) });
@@ -409,20 +716,68 @@ app.post('/api/me/pin', auth, (req, res) => {
   const keep = (req.headers.authorization || '').slice(7);
   db.prepare('UPDATE users SET pin=? WHERE id=?').run(hashPin(new_pin), req.user.id);
   db.prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').run(req.user.id, hashToken(keep));
+  // a PIN change is a security notice: it ignores the notification switches on purpose
+  notify(req.user.id, 'security', 'تم تغيير الرقم السري', 'لو مش إنت اللي غيّرته، استخدم كود الاسترجاع فورًا أو كلّم الدعم.');
   res.json({ ok: true });
 });
 
 app.get('/api/me', auth, (req, res) => res.json({ ...sellerSummary(req.user.id), is_admin: !!req.user.is_admin, hide_activity: !!req.user.hide_activity }));
 
 app.put('/api/me', auth, (req, res) => {
-  const { hide_activity } = req.body || {};
-  if (typeof hide_activity !== 'boolean') return res.status(400).json({ error: 'hide_activity boolean required' });
-  db.prepare('UPDATE users SET hide_activity=? WHERE id=?').run(hide_activity ? 1 : 0, req.user.id);
-  res.json({ ok: true, hide_activity });
+  const { hide_activity, name, governorate, avatar } = req.body || {};
+  if (hide_activity !== undefined && typeof hide_activity !== 'boolean') return res.status(400).json({ error: 'hide_activity boolean required' });
+  if (name !== undefined) {
+    const clean = typeof name === 'string' ? name.trim().replace(/\s+/g, ' ') : '';
+    if (clean.length < 2 || clean.length > 60) return res.status(400).json({ error: 'name must be 2-60 characters' });
+    db.prepare('UPDATE users SET name=? WHERE id=?').run(clean, req.user.id);
+  }
+  // governorate drives the "near me" filter and distance ordering, so it must be a real one
+  if (governorate !== undefined) {
+    if (typeof governorate !== 'string' || !GOVERNORATES.includes(governorate)) return res.status(400).json({ error: 'unknown governorate' });
+    db.prepare('UPDATE users SET governorate=? WHERE id=?').run(governorate, req.user.id);
+  }
+  // avatar must be a path this server itself produced ("" clears it); never an arbitrary URL
+  if (avatar !== undefined) {
+    if (typeof avatar !== 'string') return res.status(400).json({ error: 'avatar must be text' });
+    if (avatar !== '') {
+      if (!/^\/uploads\/[A-Za-z0-9._-]+$/.test(avatar)) return res.status(400).json({ error: 'avatar must be an uploaded file' });
+      if (!fs.existsSync(path.join(UPLOADS_DIR, avatar.replace('/uploads/', '')))) return res.status(400).json({ error: 'avatar file not found' });
+    }
+    db.prepare('UPDATE users SET avatar=? WHERE id=?').run(avatar, req.user.id);
+  }
+  if (hide_activity !== undefined) db.prepare('UPDATE users SET hide_activity=? WHERE id=?').run(hide_activity ? 1 : 0, req.user.id);
+  const me = db.prepare('SELECT name, governorate, avatar, hide_activity FROM users WHERE id=?').get(req.user.id);
+  res.json({ ok: true, name: me.name, governorate: me.governorate, avatar: me.avatar || '', hide_activity: !!me.hide_activity });
+});
+
+// ---------- notification switches (per group, stored on the server) ----------
+app.get('/api/me/notification-prefs', auth, (req, res) => {
+  const row = db.prepare('SELECT * FROM notification_prefs WHERE user_id=?').get(req.user.id);
+  const out = {};
+  for (const g of NOTIFY_GROUPS) out[g] = row ? !!row[g] : true;
+  res.json({ prefs: out, groups: NOTIFY_GROUPS });
+});
+app.put('/api/me/notification-prefs', auth, (req, res) => {
+  const body = req.body || {};
+  const keys = Object.keys(body);
+  if (!keys.length) return res.status(400).json({ error: 'no fields' });
+  const bad = keys.filter(k => !NOTIFY_GROUPS.includes(k));
+  if (bad.length) return res.status(400).json({ error: 'unknown group', fields: bad });
+  const nonBool = keys.filter(k => typeof body[k] !== 'boolean');
+  if (nonBool.length) return res.status(400).json({ error: 'values must be boolean', fields: nonBool });
+  db.prepare('INSERT OR IGNORE INTO notification_prefs(user_id) VALUES (?)').run(req.user.id);
+  for (const k of keys) db.prepare(`UPDATE notification_prefs SET ${k}=? WHERE user_id=?`).run(body[k] ? 1 : 0, req.user.id);
+  const row = db.prepare('SELECT * FROM notification_prefs WHERE user_id=?').get(req.user.id);
+  const out = {};
+  for (const g of NOTIFY_GROUPS) out[g] = !!row[g];
+  res.json({ ok: true, prefs: out });
 });
 app.post('/api/auth/logout', auth, (req, res) => {
   const h = req.headers.authorization || '';
   db.prepare('DELETE FROM sessions WHERE token=?').run(hashToken(h.slice(7)));
+  // the device's refresh token dies with the session, otherwise sign-out would only last an hour
+  const rt = typeof req.body?.refresh_token === 'string' ? req.body.refresh_token.trim() : '';
+  if (rt) db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE token_hash=? AND user_id=? AND revoked_at IS NULL').run(Date.now(), hashToken(rt), req.user.id);
   res.json({ ok: true });
 });
 
@@ -431,24 +786,43 @@ app.post('/api/auth/logout', auth, (req, res) => {
 // labeled demo. The flow (code entry, wrong-code handling, attempt limits, badge) is real.
 const verifyFails = new Map();
 setInterval(() => { const t = Date.now(); for (const [k, v] of verifyFails) if (v.reset < t) verifyFails.delete(k); }, 60000).unref();
-app.post('/api/me/verify/start', auth, (req, res) => {
+const verifyStarts = new Map(); // userId -> {count, reset}
+const VERIFY_TTL_MS = 10 * 60000;
+app.post('/api/me/verify/start', auth, async (req, res) => {
   if (req.user.verified) return res.status(409).json({ error: 'already verified' });
+  const gate = verifyStarts.get(req.user.id) || { count: 0, reset: Date.now() + VERIFY_TTL_MS };
+  if (gate.reset < Date.now()) { gate.count = 0; gate.reset = Date.now() + VERIFY_TTL_MS; }
+  if (!RL_OFF && gate.count >= 3) return res.status(429).json({ error: 'too many codes, try again later', retry: '١٠ دقايق' });
+  gate.count += 1; verifyStarts.set(req.user.id, gate);
   const code = String(crypto.randomInt(1000, 10000));
-  db.prepare('UPDATE users SET verify_code=? WHERE id=?').run(code, req.user.id);
-  res.json({ ok: true, demo: true, demo_code: code });
+  // stored hashed with a 10-minute life: a leaked database row is not a usable code
+  db.prepare('UPDATE users SET verify_code=?, verify_expires=?, verify_attempts=0 WHERE id=?')
+    .run(hashPin(code), Date.now() + VERIFY_TTL_MS, req.user.id);
+  const sent = noteSend(await messenger.sendCode(req.user.phone, code));
+  const delivered = sent.delivered;
+  // the code itself never comes back in the response unless this is the local demo
+  // (SOUQ_DEMO_CODES=0 or NODE_ENV=production turns even that off).
+  res.json({
+    ok: true, delivered, channel: sent.channel || messenger.preferred, fallback: sent.fallback,
+    expires_in_seconds: VERIFY_TTL_MS / 1000,
+    ...(demoCodes() ? { demo: true, demo_code: code } : {}),
+  });
 });
 app.post('/api/me/verify/confirm', auth, (req, res) => {
   if (req.user.verified) return res.status(409).json({ error: 'already verified' });
   const rec = verifyFails.get(req.user.id) || { count: 0, reset: Date.now() + 60000 };
   if (!RL_OFF && rec.count >= 5 && rec.reset > Date.now()) return res.status(429).json({ error: 'too many attempts, try again in a minute' });
-  const row = db.prepare('SELECT verify_code FROM users WHERE id=?').get(req.user.id);
+  const row = db.prepare('SELECT verify_code, verify_expires, verify_attempts FROM users WHERE id=?').get(req.user.id);
   const code = String(req.body?.code || '');
-  if (!row?.verify_code || !/^\d{4}$/.test(code) || code !== row.verify_code) {
+  const expired = !row?.verify_expires || Number(row.verify_expires) < Date.now();
+  const ok = !!row?.verify_code && /^\d{4}$/.test(code) && !expired && verifyPin(code, row.verify_code);
+  if (!ok) {
     rec.count += 1; verifyFails.set(req.user.id, rec);
-    return res.status(400).json({ error: 'wrong code' });
+    db.prepare('UPDATE users SET verify_attempts=COALESCE(verify_attempts,0)+1 WHERE id=?').run(req.user.id);
+    return res.status(expired && row?.verify_code ? 410 : 400).json({ error: expired && row?.verify_code ? 'code expired, ask for a new one' : 'wrong code' });
   }
   verifyFails.delete(req.user.id);
-  db.prepare('UPDATE users SET verified=1, verify_code=NULL WHERE id=?').run(req.user.id);
+  db.prepare('UPDATE users SET verified=1, verify_code=NULL, verify_expires=NULL, verify_attempts=0 WHERE id=?').run(req.user.id);
   res.json({ ok: true, verified: true });
 });
 
@@ -611,7 +985,7 @@ app.get('/api/meta', (req, res) => {
   const demo = demoData();
   res.json({ demo: demo.total > 0 || (process.env.SOUQ_DEMO !== '0' && process.env.NODE_ENV !== 'production'),
     demo_data: { present: demo.listings > 0 || (demo.users > 0 && getSetting('demo_cleared') !== '1'), users: demo.users, listings: demo.listings, cleared: getSetting('demo_cleared') === '1' },
-    real_mode: REAL_RUN,  donate_max: DONATE_MAX, 
+    real_mode: REAL_RUN,  donate_max: DONATE_MAX, donate_active_cap: DONATE_ACTIVE_CAP, donate_market_ratio: DONATE_MARKET_RATIO, donate_min_age_days: donateMinAgeDays(), 
     rate_limits: RL_OFF ? 'off' : 'on',
     store_name: getSetting('store_name'),
     announcement: getSetting('announcement'),
@@ -690,10 +1064,15 @@ app.get('/api/search/suggest', (req, res) => {
   res.json({ suggestions: rows, categories: cats, ...(did_you_mean ? { did_you_mean } : {}) });
 });
 
+let vocabCache = { at: 0, map: new Map() };
 function vocabulary() {
+  // P0 fix: the typo-tolerance probe rebuilt this from a 3000-row scan on every search that
+  // contained an unknown word. It is cached for a minute, which bounds the work per request.
+  if (vocabCache.map.size && Date.now() - vocabCache.at < 60000) return vocabCache.map;
   const m = new Map();
   for (const r of db.prepare("SELECT title FROM listings WHERE status='active' ORDER BY id DESC LIMIT 3000").all())
     for (const w of normAr(asciiDigits(r.title)).split(' ')) if (w.length >= 3 && !/^\d+$/.test(w)) m.set(w, (m.get(w) || 0) + 1);
+  vocabCache = { at: Date.now(), map: m };
   return m;
 }
 const termHits = new Map();
@@ -701,6 +1080,8 @@ setInterval(() => termHits.clear(), 3600000).unref();
 function searchTermOk(ip) { const n = (termHits.get(ip) || 0) + 1; termHits.set(ip, n); return n <= (Number(process.env.SOUQ_TERM_LIMIT) || 30); }
 app.get('/api/listings', async (req, res) => {
   const { q, category, min, max, governorate, condition, sort, featured, status } = req.query;
+  // P0 fix: bound the search input. A long or repeated q made the tokenizer do unbounded work.
+  if (typeof q === 'string' && q.length > 64) return res.status(400).json({ error: 'query too long' });
   const where = [];
   const params = [];
   const scoreParams = [];
@@ -733,6 +1114,8 @@ app.get('/api/listings', async (req, res) => {
     const nq = toks.length ? toks.join(' ') : nq0;
     // optional Meilisearch: ranked ids replace the LIKE matching; every other filter still applies. null = fall back.
     meiliIds = meiliEnabled() && toks.length ? await searchIds(String(q)) : null;
+    // an empty index (or a query with no hits) must fall back to SQLite, not return zero results
+    if (Array.isArray(meiliIds) && !meiliIds.length) meiliIds = null;
     if (meiliIds) {
       where.push(meiliIds.length ? `l.id IN (${meiliIds.map(() => '?').join(',')})` : '0');
       params.push(...meiliIds);
@@ -764,6 +1147,8 @@ app.get('/api/listings', async (req, res) => {
   }
   if (category) { where.push('l.category_id=?'); params.push(Number(category)); }
   if (['rent', 'sale', 'donate'].includes(req.query.type)) { where.push('l.listing_type=?'); params.push(req.query.type); }
+  // symbolic listings never ride along in the general market view: they show only when the caller asks for them
+  else { where.push("l.listing_type!='donate'"); }
   if (min) { where.push('l.price>=?'); params.push(Number(min)); }
   if (max) { where.push('l.price<=?'); params.push(Number(max)); }
   if (governorate) { where.push('l.governorate=?'); params.push(governorate); }
@@ -829,11 +1214,63 @@ app.get('/api/compare', (req, res) => {
   res.json({ listings: rows.map(l => ({ ...listingCard(l, user?.id), category_id: l.category_id, negotiable: l.negotiable, city: l.city, description: String(l.description || '').slice(0, 140) })) });
 });
 
+// P0 fix: a "deal" is an accepted offer (buyer/seller) or an accepted rent request on that
+// listing. A chat thread or a pending offer is not a sale, so neither a rating nor the
+// can_rate flag may rest on one.
+// Publish ban ladder for confirmed violations (symbolic-price abuse and everything else the
+// moderators confirm). Publishing is what stops: an account can still read, chat and buy.
+function publishBan(userId) {
+  const u = db.prepare('SELECT publish_banned_until, banned_permanent FROM users WHERE id=?').get(userId);
+  if (!u) return null;
+  if (u.banned_permanent) return { permanent: true, until: null };
+  if (u.publish_banned_until && Date.parse(u.publish_banned_until.replace(' ', 'T') + 'Z') > Date.now()) return { permanent: false, until: u.publish_banned_until };
+  return null;
+}
+function publishBlocked(req, res) {
+  const b = publishBan(req.user.id);
+  if (!b) return false;
+  res.status(403).json({ error: b.permanent ? 'publishing disabled' : 'publishing suspended', until: b.until });
+  return true;
+}
+function recordViolation(userId, listingId, kind, adminId) {
+  db.prepare('INSERT INTO violations(user_id,listing_id,kind,admin_id) VALUES (?,?,?,?)').run(userId, listingId || null, kind || 'report', adminId || null);
+  const n = db.prepare("SELECT COUNT(*) c FROM violations WHERE user_id=? AND created_at > datetime('now','-90 days')").get(userId).c;
+  const donate = db.prepare("SELECT COUNT(*) c FROM listings WHERE user_id=? AND listing_type='donate'").get(userId).c;
+  const donateBad = db.prepare("SELECT COUNT(DISTINCT listing_id) c FROM violations WHERE user_id=? AND kind='symbolic_price' AND created_at > datetime('now','-90 days')").get(userId).c;
+  const ratio = donate > 0 ? Math.round((donateBad / donate) * 100) / 100 : 0;
+  let action = 'warning', days = 0;
+  // count first, then a pattern rule: five or more bad symbolic listings and over 30% of the
+  // account's symbolic listings is permanent regardless of the count.
+  if (n >= 4 || (donateBad >= 5 && ratio > 0.3)) { action = 'permanent'; db.prepare('UPDATE users SET banned_permanent=1 WHERE id=?').run(userId); }
+  else if (n === 3) { action = 'ban_30_days'; days = 30; }
+  else if (n === 2) { action = 'ban_7_days'; days = 7; }
+  if (days) db.prepare(`UPDATE users SET publish_banned_until=datetime('now','+${days} days') WHERE id=?`).run(userId);
+  const titles = {
+    warning: ['تحذير على إعلان', 'إعلانك خالف شروط النشر. المخالفة الجاية بتوقف النشر ٧ أيام.'],
+    ban_7_days: ['النشر موقوف ٧ أيام', 'بعد تكرار المخالفة. النشر بيرجع تلقائي بعد المدة.'],
+    ban_30_days: ['النشر موقوف ٣٠ يوم', 'بعد تكرار المخالفات. النشر بيرجع تلقائي بعد المدة.'],
+    permanent: ['النشر موقوف نهائياً', 'بعد تكرار المخالفات أو نسبة مخالفات عالية في قسم «بسعر رمزي».'],
+  }[action];
+  notify(userId, 'security', titles[0], titles[1], '');
+  return { count: n, donate_listings: donate, donate_violations: donateBad, ratio, action, days };
+}
+
+function hasClosedDeal(a, b, listingId) {
+  const lid = Number(listingId), x = Number(a), y = Number(b);
+  if (!Number.isInteger(lid) || lid <= 0 || !x || !y || x === y) return false;
+  const offer = db.prepare("SELECT 1 FROM offers WHERE listing_id=? AND status='accepted' AND ((buyer_id=? AND seller_id=?) OR (buyer_id=? AND seller_id=?)) LIMIT 1").get(lid, x, y, y, x);
+  if (offer) return true;
+  return !!db.prepare("SELECT 1 FROM rent_requests rr JOIN listings l ON l.id=rr.listing_id WHERE rr.listing_id=? AND rr.status='accepted' AND ((rr.renter_id=? AND l.user_id=?) OR (rr.renter_id=? AND l.user_id=?)) LIMIT 1").get(lid, x, y, y, x);
+}
+
 app.get('/api/listings/:id', (req, res) => {
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(req.params.id);
   if (!l) return res.status(404).json({ error: 'not found' });
   const user = optionalUser(req);
-  // moderated (hidden/rejected) listings are visible only to their owner and admins
+  // moderated (hidden/rejected) listings are visible only to their owner and admins.
+  // A soft-deleted listing is different: it is on its way out, so only an admin can still open it
+  // (moderation and restore), and nobody else learns that it ever existed.
+  if (l.deleted_at && !(user && user.is_admin)) return res.status(404).json({ error: 'not found' });
   if (['hidden', 'rejected'].includes(l.status) && !(user && (user.is_admin || user.id === l.user_id))) return res.status(404).json({ error: 'not found' });
   // count a view once per viewer per hour; the owner's own views never count
   if (l.status === 'active' && (!user || user.id !== l.user_id)) {
@@ -858,9 +1295,47 @@ app.get('/api/listings/:id', (req, res) => {
     category: db.prepare('SELECT * FROM categories WHERE id=?').get(l.category_id),
     similar: similar.map(s => listingCard(s, user?.id)),
     my_rating_of_seller: myRating || null,
-    can_rate: !!user && user.id !== l.user_id,
+    can_rate: !!user && user.id !== l.user_id && hasClosedDeal(user.id, l.user_id, l.id),
   });
 });
+
+// The symbolic ceiling for a category: the absolute cap, tightened by the market when there is enough
+// data to speak of a market. Without a sample the absolute cap stands alone.
+function symbolicCeiling(categoryId) {
+  const prices = db.prepare("SELECT price FROM listings WHERE category_id=? AND status='active' AND listing_type!='donate' AND price>0")
+    .all(Number(categoryId)).map((r) => Number(r.price)).sort((a, b) => a - b);
+  if (!prices.length || prices.length < DONATE_MARKET_SAMPLE) return { ceiling: DONATE_MAX, median: null, sample: prices.length, applied: false };
+  const median = prices[Math.floor(prices.length / 2)];
+  // under a 500 EGP median the ratio is a couple of pounds and the absolute cap already covers it
+  if (median < DONATE_MARKET_MIN_MEDIAN) return { ceiling: DONATE_MAX, median, sample: prices.length, applied: false };
+  const fromMarket = Math.floor(median * DONATE_MARKET_RATIO);
+  return { ceiling: Math.min(DONATE_MAX, fromMarket), median, sample: prices.length, applied: true };
+}
+
+// Everything a symbolic listing has to clear before it is created. Returns null when it passes.
+function symbolicGuard(user, categoryId, price) {
+  if (!user.verified) {
+    return { status: 403, body: { error: 'verify your phone before posting a symbolic-price listing', next: 'POST /api/me/verify/start', field: 'verified' } };
+  }
+  const minAge = donateMinAgeDays();
+  if (minAge > 0) {
+    const row = db.prepare('SELECT created_at FROM users WHERE id=?').get(user.id);
+    const made = row ? Date.parse(String(row.created_at).replace(' ', 'T') + 'Z') : NaN;
+    const ageDays = Number.isFinite(made) ? (Date.now() - made) / 86400000 : minAge;
+    if (ageDays < minAge) {
+      return { status: 403, body: { error: 'this account is too new for a symbolic-price listing', days_left: Math.ceil(minAge - ageDays), field: 'account_age' } };
+    }
+  }
+  const live = db.prepare("SELECT COUNT(*) c FROM listings WHERE user_id=? AND listing_type='donate' AND status IN ('active','pending')").get(user.id).c;
+  if (live >= DONATE_ACTIVE_CAP) {
+    return { status: 429, body: { error: 'symbolic listing limit reached', cap: DONATE_ACTIVE_CAP, field: 'symbolic_cap' } };
+  }
+  const { ceiling, median, sample } = symbolicCeiling(categoryId);
+  if (price > ceiling) {
+    return { status: 400, body: { error: 'symbolic price is too high', max: ceiling, median, sample, field: 'donate_price' } };
+  }
+  return null;
+}
 
 function validateListingBody(b) {
   const errors = [];
@@ -902,11 +1377,16 @@ function matchWantedPosts(listingId) {
 }
 
 app.post('/api/listings', auth, async (req, res) => {
+  if (publishBlocked(req, res)) return;
   const recentAds = db.prepare("SELECT COUNT(*) c FROM listings WHERE user_id=? AND created_at > datetime('now','-1 hour')").get(req.user.id).c;
   if (!RL_OFF && recentAds >= 10) return res.status(429).json({ error: 'rate limited', retry: 'ساعة واحدة' });
   const b = req.body || {};
   const errors = validateListingBody(b);
   if (errors.length) return res.status(400).json({ error: 'invalid fields', fields: errors });
+  if (b.listing_type === 'donate') {
+    const guard = symbolicGuard(req.user, Number(b.category_id), Number(b.price));
+    if (guard) return res.status(guard.status).json(guard.body);
+  }
   const catSlug = db.prepare('SELECT slug FROM categories WHERE id=?').get(Number(b.category_id))?.slug || '';
   const av = validateAttrs(catSlug, b.attrs);
   if (!av.ok) return res.status(400).json({ error: 'invalid attrs', detail: av.error });
@@ -1076,6 +1556,7 @@ app.put('/api/listings/:id', auth, async (req, res) => {
     db.prepare('INSERT INTO price_history(listing_id,price) VALUES (?,?)').run(l.id, l.price);
   }
   const newType = b.listing_type ?? l.listing_type;
+  const typeChanged = newType !== l.listing_type;
   db.prepare(`UPDATE listings SET title=?, description=?, price=?, negotiable=?, category_id=?, condition=?, governorate=?, city=?, risky=?, listing_type=?, rent_period=?, rent_min=?, rent_max=?, rent_deposit=?, attrs=?, updated_at=datetime('now') WHERE id=?`)
     .run(String(b.title ?? l.title).trim(), String(b.description ?? l.description).slice(0, 4000), Number(b.price ?? l.price),
       (newType === 'donate' ? 0 : (b.negotiable ?? l.negotiable)) ? 1 : 0, Number(b.category_id ?? l.category_id), b.condition ?? l.condition,
@@ -1110,6 +1591,15 @@ app.put('/api/listings/:id', auth, async (req, res) => {
         `من ${l.price.toLocaleString('en')} لـ ${newPrice.toLocaleString('en')} ج.م — إعلان في مفضلتك بقى أرخص`, `/listing/${l.id}`);
     }
   }
+  if (typeChanged) {
+    // switching a live listing between a real price and a symbolic price does not take effect in public:
+    // the listing drops out of view and waits for an admin decision (POST /api/admin/listings/:id/status)
+    db.prepare('INSERT INTO audit_log(admin_id, action, target_type, target_id, detail) VALUES (?,?,?,?,?)')
+      .run(null, 'listing_type_change', 'listing', l.id, JSON.stringify({ from: l.listing_type, to: newType, by: req.user.id, status: l.status }))
+      ;
+    if (l.status === 'active') db.prepare("UPDATE listings SET status='pending' WHERE id=?").run(l.id);
+    return res.status(202).json({ ok: true, review: true, status: l.status === 'active' ? 'pending' : l.status, from: l.listing_type, to: newType });
+  }
   res.json({ ok: true });
 });
 
@@ -1127,18 +1617,44 @@ app.post('/api/listings/:id/sold', auth, (req, res) => {
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
   if (l.status === 'sold') return res.status(400).json({ error: 'already sold' });
   if (!req.user.is_admin && ['hidden', 'rejected'].includes(l.status)) return res.status(403).json({ error: 'under moderation' });
-  db.prepare("UPDATE listings SET status='sold', sold_at=datetime('now') WHERE id=?").run(l.id);
-  db.prepare('UPDATE users SET deals_completed=deals_completed+1 WHERE id=?').run(l.user_id);
-  res.json({ ok: true });
+  // P1: marking a listing sold is the seller's claim, so it moves no counter on its own. Passing a
+  // buyer_id (the symbolic-price handover) opens an accepted record the buyer confirms.
+  const buyerId = Number(req.body?.buyer_id) || null;
+  // The handover row and the status flip are one write. Two separate statements could leave a
+  // recorded handover on a listing that is still active, or a sold listing with no handover at all,
+  // so both go inside a single transaction and the notification is sent only after it commits.
+  let handoverId = null;
+  if (buyerId) {
+    if (buyerId === l.user_id) return res.status(400).json({ error: 'buyer cannot be the owner' });
+    const conv = db.prepare('SELECT id FROM conversations WHERE listing_id=? AND buyer_id=?').get(l.id, buyerId);
+    if (!conv) return res.status(400).json({ error: 'no conversation with that buyer' });
+  }
+  const sellWithHandover = db.transaction(() => {
+    let id = null;
+    if (buyerId) {
+      id = db.prepare("INSERT INTO offers(listing_id,buyer_id,seller_id,amount,status,handover,note,responded_at) VALUES (?,?,?,?,'accepted',1,'تسليم بسعر رمزي',datetime('now'))").run(l.id, buyerId, l.user_id, Number(l.price) || 0).lastInsertRowid;
+    }
+    const upd = db.prepare("UPDATE listings SET status='sold', sold_at=datetime('now') WHERE id=? AND status<>'sold'").run(l.id);
+    if (upd.changes !== 1) throw Object.assign(new Error('listing changed under us'), { code: 'CONFLICT' });
+    return id;
+  });
+  try {
+    handoverId = sellWithHandover();
+  } catch (e) {
+    if (e.code === 'CONFLICT') return res.status(409).json({ error: 'listing changed, reload' });
+    throw e;
+  }
+  if (handoverId) notify(buyerId, 'deal', 'البائع سجّل تسليم الإعلان', `«${l.title}» — أكد الاستلام من صفحة العروض عشان الصفقة تتقفل.`, '/my/offers');
+  res.json({ ok: true, handover_offer_id: handoverId });
 });
 
 app.post('/api/listings/:id/repost', auth, (req, res) => {
+  if (publishBlocked(req, res)) return;
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(req.params.id);
   if (!l) return res.status(404).json({ error: 'not found' });
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
   // red-team: an owner could re-activate a listing the moderators hid or rejected, and sold/repost cycles farmed deals_completed
   if (!req.user.is_admin && ['hidden', 'rejected'].includes(l.status)) return res.status(403).json({ error: 'under moderation' });
-  if (l.status === 'sold') db.prepare('UPDATE users SET deals_completed=MAX(0, deals_completed-1) WHERE id=?').run(l.user_id);
   db.prepare("UPDATE listings SET status='active', sold_at=NULL, created_at=datetime('now'), stale_notified=0 WHERE id=?").run(l.id);
   res.json({ ok: true });
 });
@@ -1148,6 +1664,8 @@ app.post('/api/listings/:id/feature', auth, (req, res) => {
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(req.params.id);
   if (!l) return res.status(404).json({ error: 'not found' });
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
+  // a symbolic listing buys no visibility: promotion is refused here, not only hidden in the UI
+  if (l.listing_type === 'donate') return res.status(400).json({ error: 'symbolic-price listings cannot be promoted', field: 'listing_type' });
   db.prepare('UPDATE listings SET featured=1 WHERE id=?').run(l.id);
   res.json({ ok: true, demo: true, price: Number(getSetting('featured_price', '15')) });
 });
@@ -1163,12 +1681,12 @@ app.post('/api/listings/:id/favorite', auth, (req, res) => {
 });
 
 app.get('/api/my/favorites', auth, (req, res) => {
-  const rows = db.prepare('SELECT l.* FROM favorites f JOIN listings l ON l.id=f.listing_id WHERE f.user_id=? ORDER BY f.created_at DESC').all(req.user.id);
+  const rows = db.prepare('SELECT l.* FROM favorites f JOIN listings l ON l.id=f.listing_id WHERE f.user_id=? AND l.deleted_at IS NULL ORDER BY f.created_at DESC').all(req.user.id);
   res.json({ listings: rows.map(l => listingCard(l, req.user.id)) });
 });
 
 app.get('/api/my/listings', auth, (req, res) => {
-  const rows = db.prepare('SELECT * FROM listings WHERE user_id=? ORDER BY created_at DESC').all(req.user.id);
+  const rows = db.prepare('SELECT * FROM listings WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at DESC').all(req.user.id);
   res.json({ listings: rows.map(l => listingCard(l, req.user.id)) });
 });
 
@@ -1355,6 +1873,11 @@ app.post('/api/listings/:id/chat', auth, (req, res) => {
     const id = db.prepare('INSERT INTO conversations(listing_id,buyer_id,seller_id) VALUES (?,?,?)').run(l.id, req.user.id, l.user_id).lastInsertRowid;
     conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(id);
   }
+  // P1: a symbolic-price listing asks the seller to confirm the price before any handover.
+  if (l.listing_type === 'donate' && !conv.symbolic_asked_at) {
+    db.prepare("UPDATE conversations SET symbolic_asked_at=datetime('now') WHERE id=?").run(conv.id);
+    conv = db.prepare('SELECT * FROM conversations WHERE id=?').get(conv.id);
+  }
   res.status(201).json({ conversation_id: conv.id });
 });
 
@@ -1400,9 +1923,35 @@ app.get('/api/conversations/:id/messages', auth, (req, res) => {
     listing: l ? listingCard(l, req.user.id) : null,
     other_party: sellerSummary(otherId),
     role: c.buyer_id === req.user.id ? 'buyer' : 'seller',
+    symbolic: l && l.listing_type === 'donate' ? { asked_at: c.symbolic_asked_at || null, answer: c.symbolic_answer || '' } : null,
+    my_last_read_id: (c.buyer_id === req.user.id ? c.buyer_last_read_id : c.seller_last_read_id) || 0,
+    other_last_read_id: (c.buyer_id === req.user.id ? c.seller_last_read_id : c.buyer_last_read_id) || 0,
+    handover: db.prepare('SELECT id,status,buyer_confirmed_at FROM offers WHERE listing_id=? AND handover=1 AND buyer_id=? ORDER BY id DESC LIMIT 1').get(c.listing_id, c.buyer_id) || null,
     blocked: isBlocked(c.buyer_id, c.seller_id),
     i_blocked: !!db.prepare('SELECT 1 FROM blocks WHERE blocker_id=? AND blocked_id=?').get(req.user.id, otherId),
   });
+});
+
+// P1: the buyer answers the symbolic-price question. "no" pulls the listing out of the section
+// immediately and puts it in front of a moderator; "yes" is the first half of the two-party
+// confirmation (the second half is the buyer confirming the handover).
+app.post('/api/conversations/:id/symbolic', auth, (req, res) => {
+  const c = getConvForUser(req.params.id, req.user.id);
+  if (!c) return res.status(404).json({ error: 'not found' });
+  const l = db.prepare('SELECT * FROM listings WHERE id=?').get(c.listing_id);
+  if (!l || l.listing_type !== 'donate') return res.status(400).json({ error: 'not a symbolic-price listing' });
+  if (c.buyer_id !== req.user.id) return res.status(403).json({ error: 'only the buyer answers' });
+  const answer = req.body?.answer === 'no' ? 'no' : req.body?.answer === 'yes' ? 'yes' : null;
+  if (!answer) return res.status(400).json({ error: 'answer must be yes or no' });
+  if (c.symbolic_answer) return res.status(409).json({ error: 'already answered', answer: c.symbolic_answer });
+  db.prepare("UPDATE conversations SET symbolic_answer=?, symbolic_asked_at=COALESCE(symbolic_asked_at, datetime('now')) WHERE id=?").run(answer, c.id);
+  if (answer === 'no') {
+    db.prepare("UPDATE listings SET status='hidden' WHERE id=? AND status='active'").run(l.id);
+    notify(l.user_id, 'security', 'إعلانك خرج من قسم «بسعر رمزي»', 'المشتري قال إن السعر مش رمزي. الإعلان اتحوّل للمراجعة، ولو اتأكدت المخالفة هيتطبق سلّم الحظر.', '');
+  } else {
+    notify(l.user_id, 'symbolic', 'المشتري أكد إن السعر رمزي ✅', `على «${l.title}»`, '/listing/' + l.id);
+  }
+  res.json({ ok: true, answer });
 });
 
 app.post('/api/conversations/:id/messages', auth, async (req, res) => {
@@ -1434,6 +1983,14 @@ app.post('/api/conversations/:id/messages', auth, async (req, res) => {
   const other = c.buyer_id === req.user.id ? c.seller_id : c.buyer_id;
   const notifBody = body.startsWith('/chat-media/') ? '📷 صورة' : body.slice(0, 120);
   notify(other, 'message', `رسالة جديدة من ${req.user.name}`, notifBody, `/chat/${c.id}`);
+  // live channel: both sides get it, so the sender's other devices stay in sync too
+  const evt = {
+    conversation_id: c.id, message_id: Number(mid), sender_id: req.user.id, sender_name: req.user.name,
+    is_image: body.startsWith('/chat-media/'), body: body.startsWith('/chat-media/') ? '' : body.slice(0, 200),
+    created_at: new Date().toISOString(),
+  };
+  publish(other, 'message', evt);
+  publish(req.user.id, 'message', evt);
   res.status(201).json({ id: mid });
 });
 
@@ -1493,7 +2050,8 @@ app.post('/api/offers/:id/respond', auth, (req, res) => {
       db.prepare("UPDATE offers SET status='accepted', responded_at=datetime('now') WHERE id=?").run(o.id);
       db.prepare("UPDATE offers SET status='declined', responded_at=datetime('now') WHERE listing_id=? AND status='pending' AND id!=?").run(o.listing_id, o.id);
       db.prepare("UPDATE listings SET status='sold', sold_at=datetime('now') WHERE id=?").run(o.listing_id);
-      db.prepare('UPDATE users SET deals_completed=deals_completed+1 WHERE id IN (?,?)').run(o.seller_id, o.buyer_id);
+      // P1: accepting an offer closes the listing but no longer moves deals_completed. The counter
+      // moves once, when the buyer confirms receipt (/api/offers/:id/confirm).
     });
     tx();
     notify(o.buyer_id, 'deal', `عرضك اتقبل! 🎉`, `اتفقت على «${offerListing?.title}» بـ ${(o.counter_amount ?? o.amount).toLocaleString('ar-EG')} ج.م — اتقابلوا في مكان عام`, `/listing/${o.listing_id}`);
@@ -1520,6 +2078,23 @@ app.post('/api/offers/:id/respond', auth, (req, res) => {
   res.status(400).json({ error: 'unknown action' });
 });
 
+// P1: the buyer confirms the handover. Only this moves deals_completed, for both sides, once.
+app.post('/api/offers/:id/confirm', auth, (req, res) => {
+  const o = db.prepare('SELECT * FROM offers WHERE id=?').get(req.params.id);
+  if (!o) return res.status(404).json({ error: 'not found' });
+  if (o.buyer_id !== req.user.id) return res.status(403).json({ error: 'only the buyer confirms receipt' });
+  if (o.status !== 'accepted') return res.status(409).json({ error: 'offer is not an accepted deal' });
+  if (o.buyer_confirmed_at) return res.status(409).json({ error: 'already confirmed' });
+  const tx = db.transaction(() => {
+    db.prepare("UPDATE offers SET buyer_confirmed_at=datetime('now') WHERE id=?").run(o.id);
+    db.prepare('UPDATE users SET deals_completed=deals_completed+1 WHERE id IN (?,?)').run(o.seller_id, o.buyer_id);
+  });
+  tx();
+  const l = db.prepare('SELECT title FROM listings WHERE id=?').get(o.listing_id);
+  notify(o.seller_id, 'deal', 'المشتري أكد الاستلام ✅', `«${l?.title || ''}» اتقفلت، والصفقة اتضافت لعدّاد الطرفين.`, '/listing/' + o.listing_id);
+  res.json({ ok: true, confirmed: true });
+});
+
 // ---------- ratings ----------
 app.post('/api/ratings', auth, (req, res) => {
   const { ratee_id, listing_id, stars, comment } = req.body || {};
@@ -1528,10 +2103,10 @@ app.post('/api/ratings', auth, (req, res) => {
   if (Number(ratee_id) === req.user.id) return res.status(400).json({ error: 'cannot rate yourself' });
   // red-team: only people who actually dealt with each other on that listing can rate (blocks drive-by fake reviews and review bombing)
   {
+    // P0 fix: this used to accept any conversation or any offer, so a stranger could open a chat
+    // and rate the seller one star. Only a closed deal on this listing counts now.
     const lid = Number(listing_id), rid = Number(ratee_id);
-    const dealt = db.prepare(`SELECT 1 FROM conversations WHERE listing_id=? AND ((buyer_id=? AND seller_id=?) OR (buyer_id=? AND seller_id=?)) LIMIT 1`).get(lid, req.user.id, rid, rid, req.user.id)
-      || db.prepare(`SELECT 1 FROM offers WHERE listing_id=? AND ((buyer_id=? AND seller_id=?) OR (buyer_id=? AND seller_id=?)) LIMIT 1`).get(lid, req.user.id, rid, rid, req.user.id);
-    if (!dealt) return res.status(403).json({ error: 'no dealings with this user on this listing' });
+    if (!hasClosedDeal(req.user.id, rid, lid)) return res.status(403).json({ error: 'no closed deal with this user on this listing' });
   }
   try {
     db.prepare('INSERT INTO ratings(rater_id,ratee_id,listing_id,stars,comment) VALUES (?,?,?,?,?)')
@@ -1557,7 +2132,9 @@ app.post('/api/reports', auth, (req, res) => {
   const { listing_id, reported_user_id, reason, details } = req.body || {};
   if (!reason) return res.status(400).json({ error: 'reason required' });
   if (!listing_id && !reported_user_id) return res.status(400).json({ error: 'target required' });
-  if ((listing_id && !db.prepare('SELECT 1 FROM listings WHERE id=?').get(Number(listing_id))) || (reported_user_id && !db.prepare('SELECT 1 FROM users WHERE id=?').get(Number(reported_user_id))))
+  // a listing the owner deleted is not reportable: nobody can open it, so a case about it only
+  // fills the moderation queue with something that cannot be acted on
+  if ((listing_id && !db.prepare('SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL').get(Number(listing_id))) || (reported_user_id && !db.prepare('SELECT 1 FROM users WHERE id=?').get(Number(reported_user_id))))
     return res.status(404).json({ error: 'target not found' });
   if (reported_user_id && Number(reported_user_id) === req.user.id) return res.status(400).json({ error: 'cannot report yourself' });
   if (db.prepare("SELECT 1 FROM reports WHERE reporter_id=? AND IFNULL(listing_id,0)=? AND IFNULL(reported_user_id,0)=? AND reason=? AND status='open'").get(req.user.id, Number(listing_id) || 0, Number(reported_user_id) || 0, String(reason).slice(0, 100)))
@@ -1668,6 +2245,44 @@ app.post('/api/wanted/:id/offer', auth, (req, res) => {
 
 // ---------- admin ----------
 // Owner analytics: 30-day daily series, marketplace funnel, geography and moderation load. Aggregates only, no personal data.
+// ---------- admin audit ----------
+// Every admin request is recorded, reads included: who, what, which row, when, from where, and what
+// the server answered. Mounted as middleware before the routes so a route added later is covered
+// without anyone remembering to log it. Secrets in the body are redacted, never written.
+const ADMIN_SCRUB = /pin|password|secret|token|code|otp|authorization/i;
+const ADMIN_2FA_REQUIRED = process.env.SOUQ_ADMIN_2FA_REQUIRED === '1';
+
+function scrubAdminBody(body) {
+  if (!body || typeof body !== 'object') return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (ADMIN_SCRUB.test(k)) { out[k] = '[redacted]'; continue; }
+    out[k] = typeof v === 'string' ? v.slice(0, 120) : v;
+  }
+  return out;
+}
+
+app.use('/api/admin', auth, adminOnly, (req, res, next) => {
+  // with the flag on, an admin who has not enrolled can only finish enrolling
+  if (ADMIN_2FA_REQUIRED && !/^\/2fa\//.test(req.path)) {
+    const row = db.prepare('SELECT totp_enabled_at FROM users WHERE id=?').get(req.user.id);
+    if (!row || !row.totp_enabled_at) {
+      return res.status(403).json({ error: 'two-factor is required for admin accounts', next: 'POST /api/admin/2fa/setup' });
+    }
+  }
+  const started = Date.now();
+  res.on('finish', () => {
+    try {
+      const route = String(req.originalUrl || req.url || '').split('?')[0];
+      const idMatch = /\/api\/admin\/[a-z-]+\/(\d+)/.exec(route);
+      const detail = JSON.stringify({ status: res.statusCode, ms: Date.now() - started, ip: req.ip, body: scrubAdminBody(req.body) });
+      db.prepare('INSERT INTO audit_log(admin_id, action, target_type, target_id, detail) VALUES (?,?,?,?,?)')
+        .run(req.user.id, `${req.method} ${route}`.slice(0, 120), idMatch ? 'admin_route' : null, idMatch ? Number(idMatch[1]) : null, detail.slice(0, 500));
+    } catch { }
+  });
+  next();
+});
+
 app.get('/api/admin/analytics', auth, adminOnly, (req, res) => {
   const days = Math.min(90, Math.max(7, parseInt(req.query.days, 10) || 30));
   const series = (table) => {
@@ -1735,11 +2350,19 @@ app.get('/api/admin/reports', auth, adminOnly, (req, res) => {
 
 app.post('/api/admin/reports/:id/resolve', auth, adminOnly, (req, res) => {
   const status = req.body?.status === 'dismissed' ? 'dismissed' : 'resolved';
+  const rep0 = db.prepare('SELECT * FROM reports WHERE id=?').get(req.params.id);
+  // P1: a confirmed report can carry a violation; the ladder is applied here, once per confirmation.
+  let violation = null;
+  if (req.body?.violation === true && rep0) {
+    const target = rep0.listing_id ? db.prepare('SELECT user_id, listing_type FROM listings WHERE id=?').get(rep0.listing_id) : null;
+    const ownerId = target ? target.user_id : rep0.reported_user_id;
+    if (ownerId) violation = recordViolation(ownerId, rep0.listing_id, target && target.listing_type === 'donate' ? 'symbolic_price' : 'report', req.user.id);
+  }
   db.prepare("UPDATE reports SET status=?, resolved_at=datetime('now') WHERE id=?").run(status, req.params.id);
   audit(req.user.id, 'report_' + status, 'report', Number(req.params.id));
   const rep = db.prepare('SELECT reporter_id, reason FROM reports WHERE id=?').get(req.params.id);
   if (rep) notify(rep.reporter_id, 'report', status === 'resolved' ? 'بلاغك اتحل ✅' : 'بلاغك اتراجع واتقفل', `بخصوص: ${rep.reason}`, '');
-  res.json({ ok: true, status });
+  res.json({ ok: true, status, violation });
 });
 
 // Moderation queue: chat messages the safety scanner flagged.
@@ -1809,6 +2432,59 @@ app.post('/api/admin/users/:id/suspend', auth, adminOnly, (req, res) => {
   res.json({ ok: true, suspended: on });
 });
 
+// Owner view of the code channel: what it cost today, how close it is to the cap, and what broke.
+app.get('/api/admin/messaging', auth, adminOnly, (req, res) => {
+  res.json({
+    preferred: messenger.preferred,
+    whatsapp_configured: messenger.whatsappConfigured(),
+    sms_configured: smsConfigured(),
+    wallet: messenger.wallet.snapshot(),
+    alerts: messenger.wallet.alerts(),
+    last_send: lastCodeSend,
+  });
+});
+
+// The price-type review queue: every listing that switched between a real price and a symbolic one
+// and is still waiting, with who asked and which way it was going.
+app.get('/api/admin/type-changes', auth, adminOnly, (req, res) => {
+  const rows = db.prepare(`SELECT a.id AS change_id, a.target_id AS listing_id, a.detail, a.created_at,
+      l.title, l.price, l.listing_type, l.status, l.user_id
+    FROM audit_log a JOIN listings l ON l.id = a.target_id
+    WHERE a.action='listing_type_change' AND l.status='pending' AND l.deleted_at IS NULL
+    ORDER BY a.id DESC LIMIT 100`).all();
+  res.json({
+    count: rows.length,
+    changes: rows.map((r) => {
+      let d = {};
+      try { d = JSON.parse(r.detail || '{}'); } catch { }
+      const seller = r.user_id ? db.prepare('SELECT id, name, phone FROM users WHERE id=?').get(r.user_id) : null;
+      return { ...r, detail: undefined, from: d.from || null, to: d.to || null, seller };
+    }),
+  });
+});
+
+app.post('/api/admin/listings/:id/type-decision', auth, adminOnly, (req, res) => {
+  const l = db.prepare('SELECT * FROM listings WHERE id=? AND deleted_at IS NULL').get(req.params.id);
+  if (!l) return res.status(404).json({ error: 'not found' });
+  if (l.status !== 'pending') return res.status(409).json({ error: 'this listing is not waiting for a decision' });
+  const approve = req.body?.approve === true;
+  if (!approve) {
+    // refusing the switch puts the listing back the way it was: same type, visible again
+    const row = db.prepare("SELECT detail FROM audit_log WHERE action='listing_type_change' AND target_id=? ORDER BY id DESC LIMIT 1").get(l.id);
+    let d = {};
+    try { d = JSON.parse(row?.detail || '{}'); } catch { }
+    if (d.from) db.prepare('UPDATE listings SET listing_type=? WHERE id=?').run(d.from, l.id);
+    db.prepare("UPDATE listings SET status='active' WHERE id=?").run(l.id);
+    db.prepare('INSERT INTO audit_log(admin_id, action, target_type, target_id, detail) VALUES (?,?,?,?,?)')
+      .run(req.user.id, 'listing_type_decision', 'listing', l.id, JSON.stringify({ approve: false, restored: d.from || null }));
+    return res.json({ ok: true, approved: false, listing_type: d.from || l.listing_type, status: 'active' });
+  }
+  db.prepare("UPDATE listings SET status='active' WHERE id=?").run(l.id);
+  db.prepare('INSERT INTO audit_log(admin_id, action, target_type, target_id, detail) VALUES (?,?,?,?,?)')
+    .run(req.user.id, 'listing_type_decision', 'listing', l.id, JSON.stringify({ approve: true, listing_type: l.listing_type }));
+  res.json({ ok: true, approved: true, listing_type: l.listing_type, status: 'active' });
+});
+
 app.get('/api/admin/audit', auth, adminOnly, (req, res) => {
   res.json({ log: db.prepare('SELECT a.*, u.name AS admin_name FROM audit_log a LEFT JOIN users u ON u.id=a.admin_id ORDER BY a.id DESC LIMIT 100').all() });
 });
@@ -1832,7 +2508,14 @@ app.get('/api/admin/export/:what.csv', auth, adminOnly, (req, res) => {
   }[req.params.what];
   if (!q) return res.status(404).json({ error: 'unknown export' });
   const rows = db.prepare(q).all();
-  const head = rows.length ? Object.keys(rows[0]) : [];
+  // An empty export used to be a 2-byte file (just the BOM). Say it in words instead.
+  if (!rows.length) {
+    audit(req.user.id, 'export_' + req.params.what, 'export', 0, '0 rows');
+    const empty = req.params.what === 'reports' ? 'مفيش بلاغات' : 'مفيش بيانات';
+    res.set('Content-Type', 'text/csv; charset=utf-8').set('Content-Disposition', `attachment; filename="souq-${req.params.what}.csv"`);
+    return res.send('\ufeff' + empty + '\r\n');
+  }
+  const head = Object.keys(rows[0]);
   const body = rows.map(r => head.map(h => csvCell(r[h])).join(',')).join('\r\n');
   audit(req.user.id, 'export_' + req.params.what, 'export', 0, rows.length + ' rows');
   res.set('Content-Type', 'text/csv; charset=utf-8').set('Content-Disposition', `attachment; filename="souq-${req.params.what}.csv"`);
@@ -1873,14 +2556,61 @@ app.post('/api/admin/demo/clear', auth, adminOnly, (req, res) => {
 });
 
 app.post('/api/admin/settings', auth, adminOnly, (req, res) => {
-  const { store_name, announcement, featured_price } = req.body || {};
+  const { store_name, announcement, featured_price, donate_min_age_days } = req.body || {};
   if ((store_name !== undefined && (typeof store_name !== 'string' || store_name.length > 80)) || (announcement !== undefined && (typeof announcement !== 'string' || announcement.length > 300)) ||
-      (featured_price !== undefined && !(Number.isFinite(Number(featured_price)) && Number(featured_price) >= 0 && Number(featured_price) <= 100000)))
+      (featured_price !== undefined && !(Number.isFinite(Number(featured_price)) && Number(featured_price) >= 0 && Number(featured_price) <= 100000)) ||
+      (donate_min_age_days !== undefined && !(Number.isFinite(Number(donate_min_age_days)) && Number(donate_min_age_days) >= 0 && Number(donate_min_age_days) <= 365)))
     return res.status(400).json({ error: 'invalid settings' });
   if (store_name !== undefined) setSetting('store_name', store_name);
   if (announcement !== undefined) setSetting('announcement', announcement);
   if (featured_price !== undefined) setSetting('featured_price', featured_price);
+  if (donate_min_age_days !== undefined) setSetting('donate_min_age_days', donate_min_age_days);
   res.json({ ok: true });
+});
+
+// ---------- WhatsApp Cloud API webhook ----------
+// Meta verifies the endpoint with a GET handshake, then reports what happened to every message with a
+// signed POST. The signature is checked over the raw body before anything reads the payload, because
+// a forged "delivered" would silence the SMS fallback for a code that never arrived.
+const WA_VERIFY_TOKEN = process.env.SOUQ_WA_VERIFY_TOKEN || '';
+const WA_APP_SECRET = process.env.SOUQ_WA_APP_SECRET || '';
+
+app.get('/api/whatsapp/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = String(req.query['hub.verify_token'] || '');
+  const challenge = req.query['hub.challenge'];
+  if (mode !== 'subscribe') return res.status(400).json({ error: 'bad mode' });
+  if (!WA_VERIFY_TOKEN || token !== WA_VERIFY_TOKEN) return res.status(403).json({ error: 'bad verify token' });
+  res.type('text/plain').send(String(challenge || ''));
+});
+
+app.post('/api/whatsapp/webhook', (req, res) => {
+  if (!WA_APP_SECRET) return res.status(503).json({ error: 'webhook secret not configured' });
+  const sig = String(req.get('x-hub-signature-256') || '');
+  const raw = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+  const expected = 'sha256=' + crypto.createHmac('sha256', WA_APP_SECRET).update(raw).digest('hex');
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return res.status(403).json({ error: 'bad signature' });
+  }
+  let handled = 0;
+  for (const entry of (req.body && req.body.entry) || []) {
+    for (const change of entry.changes || []) {
+      const value = change.value || {};
+      for (const st of value.statuses || []) {
+        const id = String(st.id || '');
+        if (!id) continue;
+        const status = String(st.status || 'unknown');
+        const errCode = st.errors && st.errors[0] ? Number(st.errors[0].code) || null : null;
+        const at = Date.now();
+        db.prepare(`INSERT INTO wa_messages(message_id, phone, status, error_code, created_at, status_at) VALUES (?,?,?,?,?,?)
+          ON CONFLICT(message_id) DO UPDATE SET status=excluded.status, error_code=excluded.error_code, status_at=excluded.status_at`)
+          .run(id, String(st.recipient_id || ''), status, errCode, at, at);
+        if (status === 'delivered' || status === 'read') messenger.confirmDelivery(id);
+        handled += 1;
+      }
+    }
+  }
+  res.json({ ok: true, handled });
 });
 
 // ---------- static ----------
@@ -1894,6 +2624,120 @@ app.get('/chat-media/:name', auth, (req, res) => {
   if (row.buyer_id !== req.user.id && row.seller_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.sendFile(path.join(CHAT_MEDIA_DIR, name));
+});
+
+// ---------- mobile API ----------
+// Last-read pointer per participant: the app sends the id it has seen, the other side learns it
+// live so "seen" ticks work without polling.
+app.post('/api/conversations/:id/read', auth, (req, res) => {
+  const c = getConvForUser(req.params.id, req.user.id);
+  if (!c) return res.status(404).json({ error: 'not found' });
+  const maxId = Number(db.prepare('SELECT MAX(id) m FROM messages WHERE conversation_id=?').get(c.id).m) || 0;
+  const asked = Number(req.body?.last_message_id) || maxId;
+  const upto = Math.max(0, Math.min(asked, maxId));
+  db.prepare("UPDATE messages SET read_at=datetime('now') WHERE conversation_id=? AND sender_id!=? AND read_at IS NULL AND id<=?").run(c.id, req.user.id, upto);
+  const col = c.buyer_id === req.user.id ? 'buyer_last_read_id' : 'seller_last_read_id';
+  db.prepare(`UPDATE conversations SET ${col}=MAX(COALESCE(${col},0),?) WHERE id=?`).run(upto, c.id);
+  const other = c.buyer_id === req.user.id ? c.seller_id : c.buyer_id;
+  publish(other, 'read', { conversation_id: c.id, user_id: req.user.id, last_message_id: upto });
+  res.json({ ok: true, last_message_id: upto });
+});
+
+// Live channel (Server-Sent Events). EventSource cannot send headers, so the same bearer token
+// comes as ?token=. Each event carries an id; a reconnect with Last-Event-ID replays what was missed.
+app.get('/api/events', (req, res) => {
+  const token = String(req.query.token || '');
+  const row = token ? db.prepare("SELECT u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.created_at > datetime('now','-30 days')").get(hashToken(token)) : null;
+  if (!row) return res.status(401).json({ error: 'unauthorized' });
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 3000\n\n');
+  const lastId = req.headers['last-event-id'] || req.query.since;
+  if (lastId) for (const ev of replay(row.id, lastId)) res.write(frameOf(ev));
+  res.write(`event: ready\ndata: ${JSON.stringify({ user_id: row.id, clients: clientCount(row.id) + 1 })}\n\n`);
+  addClient(row.id, res);
+  const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* closed */ } }, 25000);
+  req.on('close', () => { clearInterval(ping); removeClient(row.id, res); });
+});
+
+// Devices: one row per install. The token is never returned, only its last 6 characters.
+const DEVICE_PLATFORMS = new Set(['ios', 'android', 'web']);
+app.post('/api/devices', auth, (req, res) => {
+  const platform = String(req.body?.platform || '').toLowerCase();
+  const token = String(req.body?.token || '');
+  if (!DEVICE_PLATFORMS.has(platform)) return res.status(400).json({ error: 'platform must be ios, android or web' });
+  if (token.length < 16 || token.length > 4096) return res.status(400).json({ error: 'invalid device token' });
+  const appVersion = String(req.body?.app_version || '').slice(0, 32);
+  const locale = String(req.body?.locale || '').slice(0, 16);
+  db.prepare(`INSERT INTO devices(user_id, platform, token, app_version, locale) VALUES (?,?,?,?,?)
+    ON CONFLICT(user_id, token) DO UPDATE SET platform=excluded.platform, app_version=excluded.app_version,
+      locale=excluded.locale, last_seen_at=datetime('now'), revoked_at=NULL`).run(req.user.id, platform, token, appVersion, locale);
+  const d = db.prepare('SELECT id FROM devices WHERE user_id=? AND token=?').get(req.user.id, token);
+  res.status(201).json({ id: d.id, platform });
+});
+app.get('/api/devices', auth, (req, res) => {
+  const rows = db.prepare('SELECT id, platform, token, app_version, locale, created_at, last_seen_at FROM devices WHERE user_id=? AND revoked_at IS NULL ORDER BY id DESC').all(req.user.id);
+  res.json({ devices: rows.map((d) => ({ ...d, token: '…' + d.token.slice(-6) })) });
+});
+app.delete('/api/devices/:id', auth, (req, res) => {
+  const info = db.prepare("UPDATE devices SET revoked_at=datetime('now') WHERE id=? AND user_id=? AND revoked_at IS NULL").run(Number(req.params.id) || 0, req.user.id);
+  if (!info.changes) return res.status(404).json({ error: 'not found' });
+  res.json({ ok: true });
+});
+
+// What the app needs to know about this server before it shows a "verify your phone" screen.
+app.get('/api/mobile/status', auth, (req, res) => {
+  res.json({
+    api_version: 1, live_channel: 'sse', live_channel_url: '/api/events',
+    sms_configured: smsConfigured(), push_configured: pushConfigured(),
+    otp_channel: messenger.preferred, whatsapp_configured: messenger.whatsappConfigured(),
+    uploads: { endpoint: '/api/uploads', method: 'POST', content_type: 'multipart/form-data', field: 'file', max_bytes: 2 * 1024 * 1024, formats: ['png', 'jpeg', 'webp', 'gif'] },
+    devices: (req.user ? db.prepare('SELECT COUNT(*) c FROM devices WHERE user_id=? AND revoked_at IS NULL').get(req.user.id).c : 0),
+  });
+});
+
+// Multipart image upload for the mobile clients: the phone posts bytes, the server validates the
+// magic bytes, strips EXIF by re-encoding to webp, and answers with a URL. The old base64 path
+// (POST body {image: dataUrl}) still works for the web client.
+const UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+function readMultipart(req, { maxBytes = UPLOAD_MAX_BYTES, maxFiles = 4 } = {}) {
+  return new Promise((resolve, reject) => {
+    let bb;
+    try { bb = busboy({ headers: req.headers, limits: { fileSize: maxBytes, files: maxFiles, fields: 8, parts: 12 } }); }
+    catch { return reject(new Error('not multipart')); }
+    const files = []; let tooBig = false;
+    bb.on('file', (field, stream, info) => {
+      const chunks = []; let size = 0;
+      stream.on('data', (d) => { size += d.length; if (size <= maxBytes) chunks.push(d); });
+      stream.on('limit', () => { tooBig = true; });
+      stream.on('end', () => { if (chunks.length) files.push({ field, filename: info.filename, mimeType: info.mimeType, buf: Buffer.concat(chunks) }); });
+    });
+    bb.on('error', reject);
+    bb.on('close', () => resolve({ files, tooBig }));
+    req.pipe(bb);
+  });
+}
+app.post('/api/uploads', auth, async (req, res) => {
+  if (!/^multipart\/form-data/i.test(String(req.headers['content-type'] || ''))) return res.status(415).json({ error: 'multipart/form-data required' });
+  if (!RL_OFF && !uploadRateOk(req.user.id)) return res.status(429).json({ error: 'rate limited', retry: '10 دقايق (رفع صور)' });
+  let parsed;
+  try { parsed = await readMultipart(req); } catch { return res.status(400).json({ error: 'invalid multipart body' }); }
+  if (parsed.tooBig) return res.status(413).json({ error: 'file too large', max_bytes: UPLOAD_MAX_BYTES });
+  if (!parsed.files.length) return res.status(400).json({ error: 'no file field' });
+  const kind = req.query.kind === 'chat' ? 'chat' : 'listing';
+  const dir = kind === 'chat' ? CHAT_MEDIA_DIR : UPLOADS_DIR;
+  const prefix = kind === 'chat' ? '/chat-media/' : '/uploads/';
+  const out = [];
+  for (const f of parsed.files.slice(0, 4)) {
+    const saved = await saveImageBuffer(f.buf, dir);
+    if (!saved) return res.status(400).json({ error: 'invalid image', accepts: ['png', 'jpeg', 'webp', 'gif'], max_bytes: UPLOAD_MAX_BYTES });
+    out.push({ url: prefix + saved.name, width: saved.width, height: saved.height, bytes: saved.bytes, content_type: saved.contentType });
+  }
+  res.status(201).json({ kind, files: out });
 });
 
 app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
@@ -1913,6 +2757,106 @@ if (fs.existsSync(distDir)) {
   app.get(/^\/(?!api|uploads).*/, (req, res) => { res.setHeader('Cache-Control', 'no-cache'); res.sendFile(path.join(distDir, 'index.html')); });
 }
 
+// push needs the device list but must not import the database; index.js hands it over here
+setDeviceResolver((userId) => db.prepare('SELECT token FROM devices WHERE user_id=? AND revoked_at IS NULL').all(userId));
+// ---------- refresh tokens: one sign-in per device, and no token that never expires ----------
+// Why this exists: a 30-day session means ~12 verification codes per device per year, which is the
+// biggest running cost in the plan (docs/AUTH-REFRESH.md). A long-lived refresh token removes the
+// repeat codes, but a token with no expiry can never be stopped once it leaks, so every token here
+// has expires_at, rotates on every use (each rotation restarts the full year, which is the
+// sliding window the user asked for), and a reused token kills its whole family.
+// refresh_tokens and its indexes now live in db.js, next to the rest of the schema.
+
+const ACCESS_TTL_MIN = Number(process.env.SOUQ_ACCESS_TTL_MIN || 60);       // 15 minutes – 1 hour
+const REFRESH_TTL_DAYS = Number(process.env.SOUQ_REFRESH_TTL_DAYS || 365);   // one year, sliding on every use
+
+function newRefreshToken(userId, family, deviceId) {
+  const raw = crypto.randomBytes(32).toString('hex');
+  const id = 'rt_' + crypto.randomBytes(9).toString('hex');
+  const now = Date.now();
+  db.prepare(`INSERT INTO refresh_tokens(id,user_id,family,device_id,token_hash,created_at,expires_at)
+    VALUES (?,?,?,?,?,?,?)`).run(id, userId, family, deviceId ? String(deviceId).slice(0, 64) : null, hashToken(raw), now, now + REFRESH_TTL_DAYS * 86400000);
+  return { id, token: raw };
+}
+
+function newAccessToken(userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  db.prepare('INSERT INTO sessions(token,user_id) VALUES (?,?)').run(hashToken(token), userId);
+  return token;
+}
+
+// A function declaration so the sign-in routes above can call it; the table is created at startup,
+// before the server accepts a request.
+function issueSession(userId, deviceId) {
+  const family = 'fam_' + crypto.randomBytes(9).toString('hex');
+  const rt = newRefreshToken(userId, family, deviceId);
+  return {
+    token: newAccessToken(userId),
+    refresh_token: rt.token,
+    token_type: 'Bearer',
+    access_expires_in: ACCESS_TTL_MIN * 60,
+    refresh_expires_in: REFRESH_TTL_DAYS * 86400,
+  };
+}
+
+// Rotate: every refresh returns a new pair and burns the old token. Presenting a token that was
+// already rotated counts as theft: the whole family is revoked and every session is dropped.
+app.post('/api/auth/refresh', (req, res) => {
+  const raw = typeof req.body?.refresh_token === 'string' ? req.body.refresh_token.trim() : '';
+  if (!raw) return res.status(400).json({ error: 'refresh_token is required' });
+  const row = db.prepare('SELECT * FROM refresh_tokens WHERE token_hash=?').get(hashToken(raw));
+  if (!row) return res.status(401).json({ error: 'invalid_refresh_token' });
+  if (row.revoked_at) return res.status(401).json({ error: 'refresh_revoked' });
+  if (row.rotated_at) {
+    const now = Date.now();
+    db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE family=? AND revoked_at IS NULL').run(now, row.family);
+    db.prepare('UPDATE refresh_tokens SET reused_at=? WHERE id=?').run(now, row.id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(row.user_id);
+    return res.status(401).json({ error: 'refresh_reused', note: 'الرمز ده اتستخدم قبل كده، فكل الجلسات اتقفلت. سجّل دخول تاني.' });
+  }
+  if (row.expires_at < Date.now()) return res.status(401).json({ error: 'refresh_expired' });
+  const next = newRefreshToken(row.user_id, row.family, row.device_id);
+  db.prepare('UPDATE refresh_tokens SET rotated_at=?, replaced_by=? WHERE id=?').run(Date.now(), next.id, row.id);
+  res.json({
+    token: newAccessToken(row.user_id), refresh_token: next.token, token_type: 'Bearer',
+    access_expires_in: ACCESS_TTL_MIN * 60, refresh_expires_in: REFRESH_TTL_DAYS * 86400,
+  });
+});
+
+// Sign out everywhere: every refresh token and every session for the account.
+app.post('/api/auth/logout-all', auth, (req, res) => {
+  const now = Date.now();
+  const tokens = db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').run(now, req.user.id).changes;
+  const sessions = db.prepare('DELETE FROM sessions WHERE user_id=?').run(req.user.id).changes;
+  res.json({ ok: true, revoked_tokens: tokens, ended_sessions: sessions });
+});
+
+// The device list, so one device can be cancelled without touching the others.
+app.get('/api/auth/devices', auth, (req, res) => {
+  const rows = db.prepare(`SELECT device_id, MAX(created_at) AS last_seen, COUNT(*) AS tokens
+    FROM refresh_tokens WHERE user_id=? AND revoked_at IS NULL GROUP BY device_id ORDER BY last_seen DESC`).all(req.user.id);
+  res.json({ devices: rows.map((r) => ({ device_id: r.device_id || 'unknown', last_seen: new Date(r.last_seen).toISOString(), tokens: r.tokens })) });
+});
+
+app.delete('/api/auth/devices/:device', auth, (req, res) => {
+  const n = db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE user_id=? AND device_id=? AND revoked_at IS NULL')
+    .run(Date.now(), req.user.id, String(req.params.device)).changes;
+  if (!n) return res.status(404).json({ error: 'device not found' });
+  res.json({ ok: true, revoked_tokens: n });
+});
+
 const server = app.listen(PORT, () => console.log(`Souq Mostamal running on http://localhost:${PORT}`));
 // slow-client (slowloris) limits: a client has 15 s to send headers and 60 s to finish a request
 server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000; server.maxHeadersCount = 60;
+
+// Graceful shutdown: stop accepting connections, let in-flight requests finish, close the database.
+// Needed for a clean restart during a deploy, and so a test run that stops the server lets the
+// process exit normally instead of being killed (killed processes skip exit handlers, which is
+// exactly what a coverage or profiler run needs to flush).
+const shutdown = () => {
+  server.close(() => { try { db.close(); } catch { /* already closed */ } process.exit(0); });
+  setTimeout(() => process.exit(0), 5000).unref();
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+

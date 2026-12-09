@@ -1,0 +1,10 @@
+import { startServer, startChrome, session, sleep } from './harness.mjs';
+const PORT = 38206, CDP = 9316;
+const server = await startServer({ port: PORT, dataDir: '/tmp/jdata-tab' });
+const chrome = await startChrome(CDP, '/tmp/jprofile-tab');
+const B = `http://127.0.0.1:${PORT}`;
+const s = await session({ debugPort: CDP, width: 768, height: 1024, scale: 2, mobile: false });
+await s.evaluate(`location.href=${JSON.stringify(B + '/#/browse')}`); await sleep(3500);
+console.log(await s.state());
+await s.shot('/downloads/fix-t-browse-after.png');
+await s.close(); chrome.kill('SIGKILL'); server.kill('SIGTERM'); process.exit(0);

@@ -35,6 +35,38 @@ export function saveDataUrlImage(dataUrl, uploadsDir) {
   return name;
 }
 
+// One validated entry point for image bytes, shared by the data-URL path (web) and the multipart
+// path (mobile). Magic bytes decide the type, dimensions are read from the header before any
+// decode, and everything that is not a GIF is re-encoded to webp at max 1600px so EXIF (including
+// GPS) never reaches disk. The client filename is never used.
+export async function saveImageBuffer(buf, uploadsDir) {
+  if (!Buffer.isBuffer(buf) || !buf.length || buf.length > 2 * 1024 * 1024) return null;
+  const head = buf.subarray(0, 12);
+  const isPng = head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+  const isJpg = head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  const isGif = head.length >= 4 && head.toString('ascii', 0, 4) === 'GIF8';
+  const isWebp = head.length >= 12 && head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WEBP';
+  if (!isPng && !isJpg && !isGif && !isWebp) return null;
+  const dim = imageDimensions(buf, { isPng, isJpg, isGif, isWebp });
+  if (dim && (dim.w > 4096 || dim.h > 4096 || dim.w * dim.h > 20_000_000)) return null;
+  let out = buf, ext = isPng ? 'png' : isWebp ? 'webp' : isGif ? 'gif' : 'jpg', contentType = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+  if (!isGif) {
+    try {
+      const img = sharp(buf, { failOn: 'error' }).rotate();
+      const meta = await img.metadata();
+      const resized = await img.resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
+      out = resized; ext = 'webp'; contentType = 'image/webp';
+      const after = await sharp(resized).metadata();
+      const name = `img-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.webp`;
+      fs.writeFileSync(path.join(uploadsDir, name), out);
+      return { name, width: after.width || meta.width, height: after.height || meta.height, bytes: out.length, contentType };
+    } catch { return null; }
+  }
+  const name = `img-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
+  fs.writeFileSync(path.join(uploadsDir, name), out);
+  return { name, width: dim?.w || 0, height: dim?.h || 0, bytes: out.length, contentType };
+}
+
 export function placeholderSvg(title, categoryIcon, seedIdx = 0) {
   const [c1, c2] = PALETTES[seedIdx % PALETTES.length];
   const safeTitle = String(title).slice(0, 40).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

@@ -2,8 +2,10 @@
 const B = process.env.BASE || 'http://localhost:3700'; let f = 0;
 const ok = (n, c, x = '') => { console.log((c ? 'PASS ' : 'FAIL ') + n + (c ? '' : ' ' + x)); if (!c) f++; };
 const call = async (p, t, m = 'GET', b) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) }, body: b ? JSON.stringify(b) : undefined }); const tx = await r.text(); let j; try { j = JSON.parse(tx); } catch { j = null; } return { s: r.status, j, t: tx }; };
+// sign-up now needs proof of phone ownership: ask for a code, then register with it
+const codeFor = async (phone) => { const r = await call('/api/auth/otp/start', null, 'POST', { phone }); return (r && (r.j?.demo_code ?? r.data?.demo_code)) || null; };
 const phone = '01255' + String(Date.now()).slice(-6);
-const reg = await call('/api/auth/register', null, 'POST', { name: 'مستخدم اختبار', phone, pin: '246810', governorate: 'القاهرة' });
+const reg = await call('/api/auth/register', null, 'POST', { name: 'مستخدم اختبار', phone, pin: '246810', governorate: 'القاهرة' , code: await codeFor(phone) });
 const tok = reg.j.token; ok('registered', !!tok, reg.t);
 const cat = (await call('/api/meta')).j.categories[0].id;
 const l = await call('/api/listings', tok, 'POST', { title: 'سلعة للمسح', price: 500, category_id: cat, condition: 'جيد', governorate: 'القاهرة', description: 'اختبار' });

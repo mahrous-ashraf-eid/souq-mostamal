@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import { api, processImage, formatPrice } from '../api.js';
 import { MetaCtx, UserCtx } from '../App.jsx';
 import { Spinner, toast, nav } from '../ui.jsx';
@@ -53,6 +53,7 @@ export default function Post({ id }) {
     }
   }, [form, editing]);
 
+  const [gone, setGone] = useState(false);
   useEffect(() => {
     if (!editing) return;
     api(`/api/listings/${id}`).then(d => {
@@ -63,7 +64,12 @@ export default function Post({ id }) {
         rent_min: d.rent_min ?? '', rent_max: d.rent_max ?? '', rent_deposit: d.rent_deposit ?? '',
         governorate: d.governorate, city: d.city, attrs: d.attrs || {},
       });
-    }).catch(() => toast(t('post.toast.loaderr'), true));
+    }).catch((e) => {
+      // 404 means the ad was deleted (by the owner on another device, or by moderation).
+      // An empty form that looks editable is worse than saying so.
+      if (e?.status === 404) { setGone(true); return; }
+      toast(t('post.toast.loaderr'), true);
+    });
   }, [id]);
 
   useEffect(() => {
@@ -105,9 +111,22 @@ export default function Post({ id }) {
   const donMax = meta?.donate_max || 100;
   const donOk = form.listing_type !== 'donate' || (Number.isInteger(Number(form.price)) && Number(form.price) >= 1 && Number(form.price) <= donMax);
   const step2ok = form.title.trim().length >= 3 && form.price !== '' && Number(form.price) >= 0 && donOk;
+  // A greyed "next" with no reason is a dead end: say what is still missing.
+  const step1Missing = [!form.category_id ? t('post.shortCategory') : null].filter(Boolean);
+  const step2Missing = [
+    form.title.trim().length < 3 ? t('post.shortTitle') : null,
+    form.price === '' || Number(form.price) < 0 ? t('post.shortPrice') : null,
+    !donOk ? t('post.shortPrice') : null,
+  ].filter(Boolean);
+  const step3Missing = [!form.governorate ? t('lg.gov') : null].filter(Boolean);
   const step3ok = !!form.governorate;
 
+  // A triple-tap on «انشر» used to create three identical listings: setBusy() is async, so every
+  // click in the same tick passed the disabled check. The ref is checked synchronously instead.
+  const publishing = useRef(false);
   const publish = async () => {
+    if (publishing.current) return;
+    publishing.current = true;
     setBusy(true);
     try {
       const body = { ...form, price: Number(form.price),
@@ -126,7 +145,7 @@ export default function Post({ id }) {
       }
     } catch (e) {
       toast(t('post.toast.err'), true);
-    } finally { setBusy(false); }
+    } finally { publishing.current = false; setBusy(false); }
   };
 
   // M51 ready-made description templates (per category, Egyptian)
@@ -152,6 +171,14 @@ export default function Post({ id }) {
     ? meta.categories.find(c => c.id === smart.suggested_category_id) : null;
 
   const cat = meta.categories.find(c => c.id === Number(form.category_id));
+
+  if (gone) return (
+    <div className="container"><div className="empty" role="alert">
+      <div className="big">🗑️</div>
+      <p>{t('post.gone')}</p>
+      <button className="btn btn-primary" onClick={() => nav('/my/listings')}>{t('post.goneBtn')}</button>
+    </div></div>
+  );
 
   return (
     <div className="container">
@@ -197,6 +224,7 @@ export default function Post({ id }) {
               <div className="hint">{t('post.images.hint')}</div>
             </div>
             <button className="btn btn-primary btn-block" disabled={!step1ok} onClick={() => setStep(2)}>{t('post.next')}</button>
+            {!step1ok && <div className="hint" role="status">{t('post.missing').replace('%fields', step1Missing.join('، '))}</div>}
           </>
         )}
 
@@ -325,6 +353,7 @@ export default function Post({ id }) {
               <textarea rows="5" value={form.description} onChange={e => set('description', e.target.value)}
                 placeholder={t('post.descPh')} />
             </div>
+            {!step2ok && <div className="hint" role="status">{t('post.missing').replace('%fields', step2Missing.join('، '))}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-ghost" onClick={() => setStep(1)}>{t('post.prev')}</button>
               <button className="btn btn-primary" style={{ flex: 1 }} disabled={!step2ok} onClick={() => setStep(3)}>{t('post.next')}</button>
@@ -354,6 +383,7 @@ export default function Post({ id }) {
             <p style={{ fontSize: '.8rem', color: 'var(--muted)' }}>
               {t('post.agree')} <a href="#/safety">{t('nav.safety')}</a>.
             </p>
+            {!step3ok && <div className="hint" role="status">{t('post.missing').replace('%fields', step3Missing.join('، '))}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-ghost" onClick={() => setStep(2)}>{t('post.prev')}</button>
               <button className="btn btn-primary" style={{ flex: 1 }} disabled={!step3ok || busy} onClick={publish}>

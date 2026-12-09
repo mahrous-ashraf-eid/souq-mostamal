@@ -14,16 +14,23 @@
     "backup": "node scripts/backup.mjs",
     "restore": "node scripts/restore.mjs",
     "reset-pin": "node scripts/reset-pin.mjs",
-    "test:all": "node test/with-server.cjs test/run.js tests/recovery.test.mjs tests/redteam-souq.mjs tests/redteam-souq2.mjs tests/redteam-souq3.mjs tests/ratelimit-guard.test.mjs",
-    "test:ui": "node tests/ui-sweep.mjs && node tests/ui-recovery.mjs"
+    "test:all": "node test/with-server.cjs --suite required",
+    "test:ui": "node tests/ui-sweep.mjs && node tests/ui-recovery.mjs",
+    "test:stability": "node test/stability.mjs",
+    "verify": "npm run lint && npm run build:web && npm run test:all && npm run test:stability",
+    "lint": "node test/guards.mjs",
+    "test:quarantine": "node test/with-server.cjs --suite quarantine",
+    "test:ci": "c8 --reporter=text-summary --reporter=lcov --reporter=json-summary --check-coverage --lines 70 --branches 60 --functions 70 --include='server/**' --exclude='server/seed.js' node test/with-server.cjs --suite required --junit reports/junit.xml --summary reports/summary.json"
   },
   "dependencies": {
     "better-sqlite3": "^12.4.1",
+    "busboy": "^1.6.0",
     "compression": "^1.8.2",
     "express": "^5.1.0",
     "sharp": "^0.35.5"
   },
   "devDependencies": {
+    "c8": "^12.0.0",
     "puppeteer-core": "^25.0.0"
   }
 }

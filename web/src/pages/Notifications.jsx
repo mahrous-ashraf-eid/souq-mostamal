@@ -11,6 +11,9 @@ export default function Notifications() {
   const { t } = useLang();
   const [data, setData] = useState(null);
   const [filter, setFilter] = useState('all');
+  const [prefs, setPrefs] = useState(null);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [prefsBusy, setPrefsBusy] = useState('');
 
   useEffect(() => { if (user === null) { toast(t('nt.login'), true); nav('/login'); } }, [user]);
 
@@ -20,6 +23,31 @@ export default function Notifications() {
   }).catch(() => setData({ notifications: [], unread: 0 }));
 
   useEffect(() => { if (user) load(); }, [user]);
+  useEffect(() => {
+    if (!user) return;
+    api('/api/me/notification-prefs').then(d => setPrefs(d.prefs)).catch(() => setPrefs(null));
+  }, [user]);
+
+  const GROUPS = [
+    ['messages', t('nf.g.messages'), t('nf.g.messages.h')],
+    ['offers', t('nf.g.offers'), t('nf.g.offers.h')],
+    ['search_alerts', t('nf.g.search_alerts'), t('nf.g.search_alerts.h')],
+    ['listing_updates', t('nf.g.listing_updates'), t('nf.g.listing_updates.h')],
+  ];
+  // optimistic: flip on screen, put it back if the server refuses
+  const togglePref = async (key) => {
+    if (!prefs || prefsBusy) return;
+    const next = !prefs[key];
+    setPrefs(p => ({ ...p, [key]: next }));
+    setPrefsBusy(key);
+    try {
+      const r = await api('/api/me/notification-prefs', { method: 'PUT', body: { [key]: next } });
+      setPrefs(r.prefs);
+    } catch {
+      setPrefs(p => ({ ...p, [key]: !next }));
+      toast(t('nf.prefs.err'), true);
+    } finally { setPrefsBusy(''); }
+  };
 
   if (user === undefined || user === null || data === null) return <Spinner />;
   const { notifications } = data;
@@ -34,7 +62,30 @@ export default function Notifications() {
 
   return (
     <div className="container" style={{ maxWidth: 700 }}>
-      <div className="section-title"><h2>{t('nt.title')}</h2></div>
+      <div className="section-title">
+        <h2>{t('nt.title')}</h2>
+        <button type="button" className="btn btn-ghost btn-sm" aria-expanded={prefsOpen ? 'true' : 'false'}
+          onClick={() => setPrefsOpen(o => !o)}>⚙️ {t('nf.prefs')}</button>
+      </div>
+      {prefsOpen && (
+        <div className="panel" style={{ padding: 14, marginBottom: 12 }}>
+          <div className="hint" style={{ marginBottom: 8 }}>{t('nf.prefsHint')}</div>
+          {prefs === null ? <Spinner /> : (
+            <div style={{ display: 'grid', gap: 10 }}>
+              {GROUPS.map(([key, label, hint]) => (
+                <label key={key} style={{ display: 'flex', gap: 10, alignItems: 'flex-start', cursor: prefsBusy ? 'wait' : 'pointer' }}>
+                  <input type="checkbox" checked={!!prefs[key]} disabled={!!prefsBusy} onChange={() => togglePref(key)} style={{ marginTop: 3 }} />
+                  <span>
+                    <b style={{ display: 'block' }}>{label}</b>
+                    <span className="hint">{hint}</span>
+                  </span>
+                </label>
+              ))}
+              <div className="hint">🔒 {t('nf.alwaysOn')}</div>
+            </div>
+          )}
+        </div>
+      )}
       {notifications.length > 0 && (
         <div style={{ marginBottom: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
           {FILTERS.map(f => (

@@ -25,6 +25,7 @@ export default function Admin() {
         <button className={tab === 'moderation' ? 'active' : ''} onClick={() => setTab('moderation')}><Icon n="shield" /> {t('ad.tab.moderation')}</button>
         <button className={tab === 'listings' ? 'active' : ''} onClick={() => setTab('listings')}><Icon n="tag" /> {t('ad.tab.listings')}</button>
         <button className={tab === 'users' ? 'active' : ''} onClick={() => setTab('users')}><Icon n="users" /> {t('ad.tab.users')}</button>
+        <button className={tab === 'types' ? 'active' : ''} onClick={() => setTab('types')}><Icon n="refresh" /> {t('ad.tab.types')}</button>
         <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}><Icon n="settings" /> {t('ad.tab.settings')}</button>
       </div>
       {tab === 'stats' && <Stats go={setTab} />}
@@ -33,6 +34,7 @@ export default function Admin() {
       {tab === 'moderation' && <Moderation />}
       {tab === 'listings' && <Listings />}
       {tab === 'users' && <Users />}
+      {tab === 'types' && <TypeChanges />}
       {tab === 'settings' && <><ExportButtons /><Settings /></>}
     </div>
   );
@@ -283,6 +285,46 @@ function Listings() {
   );
 }
 
+// Every listing that switched between a real price and a symbolic one waits here for a decision.
+function TypeChanges() {
+  const { t } = useLang();
+  const [rows, setRows] = useState(null);
+  const load = () => api('/api/admin/type-changes').then(d => setRows(d.changes)).catch(() => setRows([]));
+  useEffect(() => { load(); }, []);
+  if (rows === null) return <Spinner />;
+
+  const decide = async (id, approve) => {
+    try {
+      await api(`/api/admin/listings/${id}/type-decision`, { method: 'POST', body: { approve } });
+      toast(t(approve ? 'ad.types.approved' : 'ad.types.refused'));
+    } catch (e) { toast(t('ad.types.failed')); }
+    load();
+  };
+
+  if (!rows.length) return <Empty icon="✅" text={t('ad.types.empty')} />;
+  return (
+    <>
+      <p className="muted" style={{ marginBottom: 10 }}>{t('ad.types.help')}</p>
+      {rows.map(r => (
+        <div key={r.change_id} className="card" style={{ padding: 12, marginBottom: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'baseline' }}>
+            <a href={`#/listing/${r.listing_id}`}><b>{r.title}</b></a>
+            <span style={{ whiteSpace: 'nowrap' }}>{formatPrice(r.price)}</span>
+          </div>
+          <div style={{ fontSize: '.78rem', color: 'var(--muted)', margin: '4px 0 8px' }}>{r.seller?.name || '—'} · {timeAgo(r.created_at)}</div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }}>
+            <StatusPill s={r.from || 'sale'} /> <span aria-hidden="true">←</span> <StatusPill s={r.to || 'donate'} />
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => decide(r.listing_id, true)}>{t('ad.types.approve')}</button>
+            <button className="btn btn-ghost btn-sm" style={{ flex: 1 }} onClick={() => decide(r.listing_id, false)}>{t('ad.types.refuse')}</button>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
 function Users() {
   const { t } = useLang();
   const [data, setData] = useState(null);
@@ -357,11 +399,15 @@ function Settings() {
   const [storeName, setStoreName] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const [featuredPrice, setFeaturedPrice] = useState('');
+  const [donateAge, setDonateAge] = useState('3');
   useEffect(() => {
-    api('/api/meta').then(m => { setStoreName(m.store_name); setAnnouncement(m.announcement); setFeaturedPrice(m.featured_price); });
+    api('/api/meta').then(m => {
+      setStoreName(m.store_name); setAnnouncement(m.announcement);
+      setFeaturedPrice(m.featured_price); setDonateAge(String(m.donate_min_age_days ?? 3));
+    });
   }, []);
   const save = async () => {
-    await api('/api/admin/settings', { method: 'POST', body: { store_name: storeName, announcement, featured_price: featuredPrice } });
+    await api('/api/admin/settings', { method: 'POST', body: { store_name: storeName, announcement, featured_price: featuredPrice, donate_min_age_days: donateAge } });
     toast(t('ad.toast.saved'));
   };
   const clearDemo = async () => {
@@ -386,6 +432,11 @@ function Settings() {
       <div className="field">
         <label>{t('ad.featPrice')}</label>
         <input type="number" min="0" value={featuredPrice} onChange={e => setFeaturedPrice(e.target.value)} />
+      </div>
+      <div className="field">
+        <label>{t('ad.donateAge')}</label>
+        <input type="number" min="0" max="365" value={donateAge} onChange={e => setDonateAge(e.target.value)} />
+        <div className="hint">{t('ad.donateAgeHint')}</div>
       </div>
       <button className="btn btn-primary" onClick={save}>{t('ad.save')}</button>
       <hr style={{ margin: '22px 0', border: 0, borderTop: '1px solid var(--line, #e6e0d6)' }} />

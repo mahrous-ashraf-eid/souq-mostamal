@@ -15,6 +15,9 @@ const call = async (method, path, body, token) => {
   return { status: r.status, data: await j(r) };
 };
 
+// sign-up now needs proof of phone ownership: ask for a code, then register with it
+const codeFor = async (phone) => { const r = await call('POST', '/api/auth/otp/start', { phone }); return (r && (r.j?.demo_code ?? r.data?.demo_code)) || null; };
+
 const SARA = { phone: '01110000001', pin: '1234' };
 const AHMED = { phone: '01110000002', pin: '1234' };
 const ADMIN = { phone: '01000000000', pin: '0000' };
@@ -38,9 +41,9 @@ const run = async () => {
   ok('ahmed + admin login', !!ahmed && !!admin);
   r = await call('GET', '/api/me', null, sara);
   ok('/api/me returns sara', r.data?.name === 'سارة محمود');
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم تست', phone: '01999999999', pin: '432198', governorate: 'سوهاج' });
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم تست', phone: '01999999999', pin: '432198', governorate: 'سوهاج' , code: await codeFor('01999999999') });
   ok('register new user 201', r.status === 201 || r.status === 409);
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم مكرر', phone: SARA.phone, pin: '482913' });
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم مكرر', phone: SARA.phone, pin: '482913' , code: await codeFor(SARA.phone) });
   ok('duplicate phone 409', r.status === 409);
 
   console.log('== listings ==');
@@ -390,7 +393,7 @@ const run = async () => {
   }
   // register + login go through hashed PINs (invisible at API level)
   const secPhone = '0155' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم أمان', phone: secPhone, pin: '432198', governorate: 'القاهرة' });
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم أمان', phone: secPhone, pin: '432198', governorate: 'القاهرة' , code: await codeFor(secPhone) });
   ok('register works with hashed pin', r.status === 201 && r.data.token);
   r = await call('POST', '/api/auth/login', { phone: secPhone, pin: '432198' });
   ok('login works with hashed pin', r.status === 200 && r.data.token);
@@ -422,7 +425,7 @@ const run = async () => {
 
   // M61 input-length bounds (found in the security review: unbounded title/name storage)
   const bndPhone = '0156' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم حدود', phone: bndPhone, pin: '432198', governorate: 'القاهرة' });
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم حدود', phone: bndPhone, pin: '432198', governorate: 'القاهرة' , code: await codeFor(bndPhone) });
   const bnd = r.data.token;
   ok('boundary user registered', !!bnd);
   r = await call('POST', '/api/listings', { title: 'أ'.repeat(5000), price: 10, category_id: 1 }, bnd);
@@ -432,11 +435,14 @@ const run = async () => {
   ok('normal title accepted (201)', r.status === 201 && !!bndId);
   r = await call('PUT', `/api/listings/${bndId}`, { title: 'ب'.repeat(5000) }, bnd);
   ok('oversized title rejected on edit (400)', r.status === 400);
-  r = await call('POST', '/api/auth/register', { name: 'أ'.repeat(5000), phone: '0157' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0'), pin: '432198' });
+  const longNamePhone = '0157' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
+  r = await call('POST', '/api/auth/register', { name: 'أ'.repeat(5000), phone: longNamePhone, pin: '432198', code: await codeFor(longNamePhone) });
   ok('oversized name rejected (400)', r.status === 400);
-  r = await call('POST', '/api/auth/register', { name: 'ن', phone: '0158' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0'), pin: '432198' });
+  const emptyNamePhone = '0158' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
+  r = await call('POST', '/api/auth/register', { name: 'ن', phone: emptyNamePhone, pin: '432198', code: await codeFor(emptyNamePhone) });
   ok('1-char name rejected (400)', r.status === 400);
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم محافظة', phone: '0159' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0'), pin: '432198', governorate: 'محافظة وهمية' });
+  const badGovPhone = '0159' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم محافظة', phone: badGovPhone, pin: '432198', governorate: 'محافظة وهمية', code: await codeFor(badGovPhone) });
   ok('unknown governorate rejected (400)', r.status === 400);
   r = await call('POST', '/api/wanted', { title: 'و'.repeat(5000), category_id: 1 }, bnd);
   ok('oversized wanted title rejected (400)', r.status === 400);
@@ -482,7 +488,7 @@ const run = async () => {
   ok('rent fields roundtrip', rentGet.status === 200 && rentGet.data.listing_type === 'rent' && rentGet.data.rent_period === 'week' && rentGet.data.rent_min === 1 && rentGet.data.rent_max === 6 && rentGet.data.rent_deposit === 1500);
   r = await call('PUT', `/api/listings/${rentId}`, { listing_type: 'sale' }, sara);
   const toSale = await call('GET', `/api/listings/${rentId}`);
-  ok('convert rent to sale clears rent fields', r.status === 200 && toSale.data.listing_type === 'sale' && !toSale.data.rent_period);
+  ok('a price-type change goes back to review instead of switching in public', r.status === 202 && r.data.review === true && toSale.data.status === 'pending');
   r = await call('POST', '/api/listings/25/duplicate', null, ahmed);
   ok('owner duplicates own rent listing', r.status === 201);
   const rentDup = await call('GET', `/api/listings/${r.data.id}`);
@@ -532,7 +538,7 @@ const run = async () => {
 
   console.log('== anti-spam rate limits ==');
   const spamPhone = '015555' + String(Date.now()).slice(-5);
-  await call('POST', '/api/auth/register', { name: 'مستخدم تست سبام', phone: spamPhone, pin: '482913', governorate: 'القاهرة' });
+  await call('POST', '/api/auth/register', { name: 'مستخدم تست سبام', phone: spamPhone, pin: '482913', governorate: 'القاهرة' , code: await codeFor(spamPhone) });
   const spamTok = (await call('POST', '/api/auth/login', { phone: spamPhone, pin: '482913' })).data.token;
   let adRes;
   for (let i = 0; i < 10; i++) adRes = await call('POST', '/api/listings', { title: 'إعلان سبام ' + i, price: 10, category_id: 1, governorate: 'القاهرة' }, spamTok);
@@ -666,7 +672,7 @@ const run = async () => {
   const mine60 = adv.find(a => a.id === advLid);
   ok('overpriced + no offers -> priced_high with median', mine60 && mine60.kind === 'priced_high' && typeof mine60.median === 'number' && mine60.median > 0);
   ok('advice kinds are known', adv.every(a => ['no_views', 'priced_high', 'slow', 'interested'].includes(a.kind)));
-  const advFresh = (await call('POST', '/api/auth/register', { phone: '01200000099', pin: '482913', name: 'تاجر جديد' })).data;
+  const advFresh = (await call('POST', '/api/auth/register', { phone: '01200000099', pin: '482913', name: 'تاجر جديد' , code: await codeFor('01200000099') })).data;
   const advNew = (await call('GET', '/api/my/analytics', null, advFresh.token)).data.advice;
   ok('user with no listings gets empty advice', Array.isArray(advNew) && advNew.length === 0);
 
@@ -702,7 +708,7 @@ const run = async () => {
   const vehCat = r.data.categories.find(c => c.slug === 'vehicles');
   ok('meta exposes category_attrs for vehicles', Array.isArray(r.data.category_attrs?.vehicles) && r.data.category_attrs.vehicles.some(f => f.key === 'year'));
   const specPhone = '0161' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'بائع مواصفات', phone: specPhone, pin: '432198', governorate: 'الجيزة' });
+  r = await call('POST', '/api/auth/register', { name: 'بائع مواصفات', phone: specPhone, pin: '432198', governorate: 'الجيزة' , code: await codeFor(specPhone) });
   const spec = r.data.token;
   r = await call('POST', '/api/listings', { title: 'سيارة اختبار مواصفات مضبوطة', price: 250000, category_id: vehCat.id, governorate: 'الجيزة', attrs: { brand: 'تويوتا', year: 2020, kilometers: 60000, transmission: 'أوتوماتيك', fuel: 'بنزين' } }, spec);
   const specId = r.data?.id;
@@ -729,7 +735,7 @@ const run = async () => {
 
   console.log('== seller verification demo (M63) ==');
   const verPhone = '0162' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'بائع توثيق', phone: verPhone, pin: '432198', governorate: 'القاهرة' });
+  r = await call('POST', '/api/auth/register', { name: 'بائع توثيق', phone: verPhone, pin: '432198', governorate: 'القاهرة' , code: await codeFor(verPhone) });
   const verTok = r.data.token;
   r = await call('GET', '/api/me', null, verTok);
   ok('new user not verified', r.data.verified === false);
@@ -764,7 +770,7 @@ const run = async () => {
   ok('verified filter includes sara listing', r.data.listings.some(l => l.id === saraLid));
   // wrong-code brute force: 5 bad attempts in a minute -> 429
   const bfPhone = '0163' + String(Math.floor(Math.random() * 1e7)).padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'مستخدم محاولات', phone: bfPhone, pin: '432198' });
+  r = await call('POST', '/api/auth/register', { name: 'مستخدم محاولات', phone: bfPhone, pin: '432198' , code: await codeFor(bfPhone) });
   const bfTok = r.data.token;
   await call('POST', '/api/me/verify/start', {}, bfTok);
   let bfLast;
@@ -824,7 +830,7 @@ const run = async () => {
   console.log('== image upload hardening (M68) ==');
   const sharp = (await import('sharp')).default;
   const up = Math.floor(Math.random() * 1e7).toString().padStart(7, '0');
-  r = await call('POST', '/api/auth/register', { name: 'رافع صور', phone: '0150' + up, pin: '432198' });
+  r = await call('POST', '/api/auth/register', { name: 'رافع صور', phone: '0150' + up, pin: '432198' , code: await codeFor('0150' + up) });
   const upTok = r.data.token;
   ok('upload test user registered', !!upTok);
   const getListingImg = async (title, dataUrl) => {

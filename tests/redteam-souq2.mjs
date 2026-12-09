@@ -5,7 +5,9 @@ const B = process.env.BASE || 'http://localhost:3700';
 const holes = []; let total = 0;
 const rec = (n, ok, note = '') => { total++; console.log((ok ? 'BLOCKED ' : 'HOLE    ') + n + (note !== '' ? ' -> ' + note : '')); if (!ok) holes.push(n); };
 const call = async (p, tok, m = 'GET', b, h = {}) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}), ...h }, body: b !== undefined ? (typeof b === 'string' ? b : JSON.stringify(b)) : undefined }); const t = await r.text(); let j = null; try { j = JSON.parse(t); } catch {} return { s: r.status, j, t, h: r.headers }; };
-let n = 0; const reg = async (name, ip) => { const phone = '012' + String(30000000 + (Date.now() % 1e6) * 10 + (n++)).slice(0, 8); const r = await call('/api/auth/register', null, 'POST', { name, phone, pin: '482916' }, ip ? { 'X-Forwarded-For': ip } : {}); return { tok: r.j?.token, id: r.j?.user?.id, phone, s: r.s }; };
+// sign-up now needs proof of phone ownership: ask for a code, then register with it
+const codeFor = async (phone) => { const r = await call('/api/auth/otp/start', null, 'POST', { phone }); return (r && (r.j?.demo_code ?? r.data?.demo_code)) || null; };
+let n = 0; const reg = async (name, ip) => { const phone = '012' + String(30000000 + (Date.now() % 1e6) * 10 + (n++)).slice(0, 8); const r = await call('/api/auth/register', null, 'POST', { name, phone, pin: '482916', code: await codeFor(phone) }, ip ? { 'X-Forwarded-For': ip } : {}); return { tok: r.j?.token, id: r.j?.user?.id, phone, s: r.s }; };
 const meta = (await call('/api/meta')).j; const cat = meta.categories[0].id;
 const mk = async (u, extra = {}) => (await call('/api/listings', u.tok, 'POST', { title: 'اختبار سلعة', price: 1000, category_id: cat, condition: 'جيد', governorate: 'القاهرة', ...extra })).j?.id;
 const A = await reg('بائع'), Bu = await reg('مشتري'), C = await reg('دخيل');

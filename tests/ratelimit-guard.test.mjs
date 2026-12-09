@@ -92,7 +92,8 @@ try {
         const r = await fetch(base + '/api/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'حارس', phone, pin: '482916' }) });
         statuses.push(r.status);
       }
-      rec('sign-up limit still blocks the flood (429 after limit 3)', statuses.slice(0, 3).every((s) => s === 201) && statuses.slice(3).every((s) => s === 429), statuses.join(','));
+      // sign-up now needs a code, so no account is created here; the counter that matters still runs first
+      rec('sign-up limit still blocks the flood (429 after limit 3)', statuses.slice(0, 3).every((s) => s === 400) && statuses.slice(3).every((s) => s === 429), statuses.join(','));
     }
     srv.kill('SIGTERM');
   }
@@ -114,7 +115,7 @@ try {
       for (let i = 0; i < 6; i++) {
         const phone = '014' + String(50000000 + n++).slice(0, 8);
         const r = await fetch(base + '/api/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'حارس', phone, pin: '482916' }) });
-        if (r.status === 201) ok++;
+        if (r.status === 400) ok++; // a code is required now, so 400 is the pass here; 429 would mean the limit leaked
       }
       rec('harness mode really lifts the limit (6 sign-ups pass)', ok === 6, `${ok}/6`);
     }

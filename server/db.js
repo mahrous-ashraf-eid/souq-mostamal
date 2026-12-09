@@ -1,5 +1,7 @@
 import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
+import { publish } from './events.js';
+import { queuePush } from './push.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +19,10 @@ const db = new Database(process.env.SOUQ_DB || path.join(DATA_DIR, 'souq.db'));
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
+// ---- base shape ----
+// These are the tables the app was built on. Anything added to them after the fact is a numbered
+// migration in server/migrations.js, not a statement here: a column added in this file would only
+// exist on databases that booted this version, with nothing recording which shape a database is in.
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,7 +184,6 @@ CREATE TABLE IF NOT EXISTS wanted_posts (
   status TEXT NOT NULL DEFAULT 'open', -- open | closed
   created_at TEXT DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id);
 CREATE TABLE IF NOT EXISTS rent_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
@@ -189,13 +194,89 @@ CREATE TABLE IF NOT EXISTS rent_requests (
   status TEXT NOT NULL DEFAULT 'pending', -- pending | accepted | declined | cancelled
   created_at TEXT DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id);
 CREATE INDEX IF NOT EXISTS idx_rentreq_listing ON rent_requests(listing_id, status);
-
 CREATE INDEX IF NOT EXISTS idx_listings_cat ON listings(category_id, status);
 CREATE INDEX IF NOT EXISTS idx_listings_user ON listings(user_id);
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_offers_listing ON offers(listing_id);
+CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
+CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category_id);
+CREATE INDEX IF NOT EXISTS idx_listings_created ON listings(created_at);
+CREATE INDEX IF NOT EXISTS idx_listing_images_listing ON listing_images(listing_id);
+CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_buyer ON conversations(buyer_id);
+CREATE INDEX IF NOT EXISTS idx_conversations_seller ON conversations(seller_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
+CREATE INDEX IF NOT EXISTS idx_search_terms_count ON search_terms(count DESC);
+CREATE INDEX IF NOT EXISTS idx_listing_views_time ON listing_views(viewed_at);
 `);
+
+// ---- tables added after the first release ----
+// A table that did not exist before is safe to create here: `CREATE TABLE IF NOT EXISTS` either builds
+// it or does nothing, and there is no older shape of it to reconcile.
+db.exec(`CREATE TABLE IF NOT EXISTS notification_prefs (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  messages INTEGER DEFAULT 1,
+  offers INTEGER DEFAULT 1,
+  search_alerts INTEGER DEFAULT 1,
+  listing_updates INTEGER DEFAULT 1
+)`);
+
+db.exec(`CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_id INTEGER, action TEXT NOT NULL, target_type TEXT, target_id INTEGER, detail TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now'))
+)`);
+
+db.exec(`CREATE TABLE IF NOT EXISTS violations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  listing_id INTEGER,
+  kind TEXT NOT NULL,
+  admin_id INTEGER,
+  created_at TEXT DEFAULT (datetime('now'))
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_violations_user ON violations(user_id, created_at)');
+
+db.exec(`CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  platform TEXT NOT NULL,
+  token TEXT NOT NULL,
+  app_version TEXT DEFAULT '',
+  locale TEXT DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now')),
+  last_seen_at TEXT DEFAULT (datetime('now')),
+  revoked_at TEXT
+)`);
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_token ON devices(user_id, token)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id, revoked_at)');
+
+db.exec('CREATE TABLE IF NOT EXISTS login_locks (phone TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL)');
+db.exec(`CREATE TABLE IF NOT EXISTS login_otps (
+  phone TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+)`);
+
+db.exec(`CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  family TEXT NOT NULL,
+  device_id TEXT,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  rotated_at INTEGER,
+  revoked_at INTEGER,
+  replaced_by TEXT,
+  reused_at INTEGER
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_tokens(user_id)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_tokens(family)');
 
 export function getSetting(key, fallback = '') {
   const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
@@ -205,23 +286,30 @@ export function setSetting(key, value) {
   db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, String(value));
 }
 
-// listings.risky column (added in M2) — migrate in place if missing
-try { db.prepare('SELECT risky FROM listings LIMIT 1').get(); }
-catch { db.exec('ALTER TABLE listings ADD COLUMN risky INTEGER DEFAULT 0'); }
-
-// M48 rental columns — migrate in place if missing
-try { db.prepare('SELECT listing_type FROM listings LIMIT 1').get(); }
-catch {
-  db.exec("ALTER TABLE listings ADD COLUMN listing_type TEXT NOT NULL DEFAULT 'sale'");
-  db.exec("ALTER TABLE listings ADD COLUMN rent_period TEXT");
-  db.exec("ALTER TABLE listings ADD COLUMN rent_min INTEGER");
-  db.exec("ALTER TABLE listings ADD COLUMN rent_max INTEGER");
-  db.exec("ALTER TABLE listings ADD COLUMN rent_deposit INTEGER");
+// Which switch a notification kind answers to. Security and moderation notices are deliberately
+// outside the switches: a user who muted "offers" must still hear that their PIN changed.
+const NOTIFY_GROUP = {
+  message: 'messages', symbolic: 'messages',
+  offer: 'offers', deal: 'offers', rent_request: 'offers', rent_end: 'listing_updates',
+  saved_search: 'search_alerts', wanted: 'search_alerts', price_drop: 'search_alerts',
+  stale: 'listing_updates',
+};
+export const NOTIFY_GROUPS = ['messages', 'offers', 'search_alerts', 'listing_updates'];
+export function notifyGroupEnabled(userId, kind) {
+  const g = NOTIFY_GROUP[kind];
+  if (!g) return true; // security, moderation, report, info: always delivered
+  const row = db.prepare('SELECT * FROM notification_prefs WHERE user_id=?').get(userId);
+  return row ? !!row[g] : true; // no row yet = everything on
 }
-
 export function notify(userId, kind, title, body = '', link = '') {
-  db.prepare('INSERT INTO notifications(user_id,kind,title,body,link) VALUES (?,?,?,?,?)')
+  if (!notifyGroupEnabled(userId, kind)) return null;
+  const info = db.prepare('INSERT INTO notifications(user_id,kind,title,body,link) VALUES (?,?,?,?,?)')
     .run(userId, kind, title, body, link);
+  const row = { id: Number(info.lastInsertRowid), kind, title, body, link, created_at: new Date().toISOString() };
+  // the live channel and the push hook are best-effort: a notification is stored first, always
+  try { publish(userId, 'notification', row); } catch {}
+  try { queuePush(userId, { title, body, data: { kind, link, notification_id: row.id } }); } catch {}
+  return row;
 }
 
 const SCAM_PATTERNS = [
@@ -244,41 +332,6 @@ const CHAT_SCAM_PATTERNS = [
 export function scanChat(text) {
   const t = String(text || '').toLowerCase();
   return CHAT_SCAM_PATTERNS.some(p => t.includes(p.toLowerCase())) ? 1 : 0;
-}
-
-// PIN hashing (scrypt, per-user salt). Format: s1:<salt>:<hash>. Legacy plaintext is upgraded on server start.
-// Indexes on hot query columns (M24)
-db.exec(`
-CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
-CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category_id);
-CREATE INDEX IF NOT EXISTS idx_listings_user ON listings(user_id);
-CREATE INDEX IF NOT EXISTS idx_listings_created ON listings(created_at);
-CREATE INDEX IF NOT EXISTS idx_listing_images_listing ON listing_images(listing_id);
-CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id);
-CREATE INDEX IF NOT EXISTS idx_conversations_buyer ON conversations(buyer_id);
-CREATE INDEX IF NOT EXISTS idx_conversations_seller ON conversations(seller_id);
-CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
-CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
-CREATE INDEX IF NOT EXISTS idx_search_terms_count ON search_terms(count DESC);
-CREATE INDEX IF NOT EXISTS idx_listing_views_time ON listing_views(viewed_at);
-`);
-
-// last_seen column (M30): track when each user was last active
-try { db.exec("ALTER TABLE rent_requests ADD COLUMN end_reminded INTEGER DEFAULT 0"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-try { db.exec("ALTER TABLE users ADD COLUMN last_seen TEXT"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-try { db.exec("ALTER TABLE users ADD COLUMN hide_activity INTEGER DEFAULT 0"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-// M62: structured per-category specs (JSON) on listings
-try { db.exec("ALTER TABLE listings ADD COLUMN attrs TEXT NOT NULL DEFAULT '{}'"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-// M64: per-message risk flag for chat safety warnings
-try { db.exec("ALTER TABLE messages ADD COLUMN flagged INTEGER DEFAULT 0"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-
-// M63: demo phone verification
-try { db.exec("ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-try { db.exec("ALTER TABLE users ADD COLUMN verify_code TEXT"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-
-// account recovery: one-time recovery code (hashed), SMS-style reset code (hashed, 10 min, 5 tries)
-for (const col of ['recovery_hash TEXT', 'reset_hash TEXT', 'reset_expires INTEGER', 'reset_attempts INTEGER DEFAULT 0']) {
-  try { db.exec('ALTER TABLE users ADD COLUMN ' + col); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
 }
 
 // session tokens are stored only as SHA-256 hashes: a leaked database file cannot be replayed as live sessions
@@ -304,20 +357,28 @@ export function verifyPin(pin, stored) {
   return calc.length === ref.length && crypto.timingSafeEqual(calc, ref);
 }
 
+// ---- numbered, forward-only migrations, then a structural check of the result ----
+// Every table above now exists, so this is the point where the schema can be brought up to date and
+// verified. A structural problem throws here and stops the server instead of failing a request later.
+//
+// A run that has work to do takes a snapshot first when SOUQ_BACKUP_DIR is set, and records the path in
+// migration_log: the rollback story for a migration is that snapshot, because SQLite cannot undo a
+// dropped column and a `down` nobody has ever run is a promise, not a plan.
+const migrationsModule = await import('./migrations.js');
+const pending = migrationsModule.LATEST_VERSION > migrationsModule.currentVersion(db);
+let backupPath = '';
+if (pending && process.env.SOUQ_BACKUP_DIR) {
+  const { backupTo } = await import('./backup.js');
+  try {
+    const snapshot = await backupTo(db, process.env.SOUQ_BACKUP_DIR, { keepDays: 30 });
+    backupPath = snapshot.file;
+  } catch (e) {
+    throw new Error(`refusing to migrate without a backup: ${e.message}`);
+  }
+}
+export const MIGRATION_RESULT = migrationsModule.runMigrations(db, {
+  backupPath,
+  log: (m) => { if (process.env.SOUQ_MIGRATIONS_LOG) console.log(`[db] ${m}`); },
+});
+
 export default db;
-
-try { db.exec('ALTER TABLE rent_requests ADD COLUMN rate REAL'); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-try { db.exec("ALTER TABLE rent_requests ADD COLUMN note TEXT DEFAULT ''"); } catch (e) { if (!String(e).includes('duplicate column')) throw e; }
-
-// Round 5: moderation audit log + account suspension
-db.exec(`CREATE TABLE IF NOT EXISTS audit_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  admin_id INTEGER, action TEXT NOT NULL, target_type TEXT, target_id INTEGER, detail TEXT DEFAULT '',
-  created_at TEXT DEFAULT (datetime('now'))
-)`);
-try { db.prepare('SELECT suspended FROM users LIMIT 1').get(); }
-catch { db.exec('ALTER TABLE users ADD COLUMN suspended INTEGER DEFAULT 0'); db.exec("ALTER TABLE users ADD COLUMN suspend_reason TEXT DEFAULT ''"); }
-
-// Round 12: stale listing reminder flag
-try { db.prepare('SELECT stale_notified FROM listings LIMIT 1').get(); }
-catch { db.exec('ALTER TABLE listings ADD COLUMN stale_notified INTEGER DEFAULT 0'); }

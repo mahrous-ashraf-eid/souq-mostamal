@@ -35,7 +35,7 @@ export default function Chat({ id }) {
   const [reportDetails, setReportDetails] = useState('');
   const [meetup, setMeetup] = useState(null);
   const [offerAmt, setOfferAmt] = useState('');
-  const bottomRef = useRef(null);
+  const msgsRef = useRef(null);
 
   useEffect(() => {
     if (user === null) { toast(t('ld.needLogin'), true); nav('/login'); }
@@ -52,26 +52,33 @@ export default function Chat({ id }) {
     return () => clearInterval(t);
   }, [id, user]);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [thread?.messages?.length]);
+  // scroll the message list itself, never the page (scrollIntoView used to drag the whole document)
+  useEffect(() => { const el = msgsRef.current; if (el) el.scrollTop = el.scrollHeight; }, [thread?.messages?.length, thread?.offers?.length]);
 
   if (user === undefined || user === null) return <Spinner />;
 
+  // Same guard as the publish button: tapping «ابعت» three times fast sent the message three times.
+  const sending = useRef(false);
   const send = async () => {
-    if (!body.trim()) return;
+    if (!body.trim() || sending.current) return;
+    sending.current = true;
     try {
       await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { body: body.trim() } });
       setBody('');
       loadThread(id); loadConvs();
     } catch { toast(t('ld.err'), true); }
+    finally { sending.current = false; }
   };
 
   const sendImage = async (file) => {
-    if (!file) return;
+    if (!file || sending.current) return;
+    sending.current = true;
     try {
       const dataUrl = await processImage(file);
       await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { image: dataUrl } });
       loadThread(id); loadConvs();
     } catch { toast(t('ld.err'), true); }
+    finally { sending.current = false; }
   };
 
   const sendOffer = async () => {
@@ -91,6 +98,20 @@ export default function Chat({ id }) {
     const v = prompt(t('ch.counterPrompt'));
     if (v && Number(v) > 0) respondOffer(oid, 'counter', { counter_amount: Number(v) });
   };
+
+  const answerSymbolic = async (answer) => {
+    try { await api(`/api/conversations/${id}/symbolic`, { method: 'POST', body: { answer } }); toast(t('sym.sent')); loadThread(id); }
+    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+  };
+  const confirmReceipt = async (oid) => {
+    try { await api(`/api/offers/${oid}/confirm`, { method: 'POST', body: {} }); toast(t('hand.confirmed')); loadThread(id); loadConvs(); }
+    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+  };
+  const soldToBuyer = async () => {
+    try { await api(`/api/listings/${thread.listing.id}/sold`, { method: 'POST', body: { buyer_id: thread.other_party.id } }); toast(t('hand.soldDone')); loadThread(id); }
+    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+  };
+  const acceptedFromOther = !!(thread && thread.offers?.some(o => o.status === 'accepted' && o.buyer_id === thread.other_party?.id));
 
   return (
     <div className="container">
@@ -117,6 +138,8 @@ export default function Chat({ id }) {
           ) : (
             <>
               <div className="chat-head">
+                <button type="button" className="btn btn-ghost btn-sm chat-back" aria-label={t('ch.back')} title={t('ch.back')}
+                  onClick={() => nav('/chat')}>→</button>
                 <Avatar name={thread.other_party?.name} />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <b>{thread.other_party?.name}</b>
@@ -126,8 +149,11 @@ export default function Chat({ id }) {
                   </div>
                 </div>
                 <div className="chat-actions">
-                {thread.role === 'buyer' && thread.listing?.status === 'active' && (
+                {thread.role === 'buyer' && thread.listing?.status === 'active' && !thread.symbolic && (
                   <button className="btn btn-accent btn-sm" onClick={() => setOfferOpen(o => !o)}>{t('ld.makeOffer')}</button>
+                )}
+                {thread.role === 'seller' && thread.listing?.status === 'active' && (acceptedFromOther || thread.symbolic?.answer === 'yes') && (
+                  <button className="btn btn-primary btn-sm" onClick={() => { if (window.confirm(t('hand.soldConfirm', { name: thread.other_party?.name }))) soldToBuyer(); }}>{t('hand.soldBtn')}</button>
                 )}
                 <button className="btn btn-ghost btn-sm" title={t('ch.report')} aria-label={t('ch.report')}
                   onClick={() => {
@@ -182,7 +208,21 @@ export default function Chat({ id }) {
                 );
               })()}
 
-              <div className="chat-msgs">
+              {thread.symbolic?.asked_at && (
+                <div className="panel" style={{ background: 'var(--accent-soft)', border: '1px solid var(--accent)', margin: '8px 10px 0', flexShrink: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: '.9rem', marginBottom: 4 }}>🤝 {t('sym.title')}</div>
+                  <div style={{ fontSize: '.85rem', color: 'var(--muted)', marginBottom: 8 }}>{t('sym.q', { price: formatPrice(thread.listing?.price) })}</div>
+                  {thread.symbolic.answer === 'yes' ? <div style={{ fontSize: '.85rem' }}>{t('sym.answeredYes')}</div>
+                    : thread.symbolic.answer === 'no' ? <div style={{ fontSize: '.85rem' }}>{t('sym.answeredNo')}</div>
+                    : thread.role === 'buyer' ? (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button className="btn btn-primary btn-sm" onClick={() => answerSymbolic('yes')}>{t('sym.yes')}</button>
+                        <button className="btn btn-ghost btn-sm" onClick={() => answerSymbolic('no')}>{t('sym.no')}</button>
+                      </div>
+                    ) : <div style={{ fontSize: '.85rem', color: 'var(--muted)' }}>{t('sym.awaitBuyer')}</div>}
+                </div>
+              )}
+              <div className="chat-msgs" ref={msgsRef}>
                 {thread.messages.map(m => (
                   <div key={m.id} className={'msg ' + (m.sender_id === user.id ? 'mine' : 'theirs')}>
                     {/^\/chat-media\/img-[a-z0-9-]+\.(png|jpe?g|webp|gif)$/.test(m.body)
@@ -220,11 +260,18 @@ export default function Chat({ id }) {
                     {o.status === 'accepted' && (
                       <div style={{ fontSize: '.78rem', marginTop: 6, background: '#dcfce7', borderRadius: 8, padding: 6 }}>
                         {t('ch.deal', { price: formatPrice(o.amount) })}
+                        {o.buyer_confirmed_at ? <div style={{ marginTop: 4, fontWeight: 700 }}>{t('hand.done')}</div>
+                          : o.buyer_id === user.id ? (
+                            <div style={{ marginTop: 6 }}>
+                              <div style={{ marginBottom: 4 }}>{t('hand.confirmHint')}</div>
+                              <button className="btn btn-primary btn-sm" onClick={() => confirmReceipt(o.id)}>{t('hand.confirm')}</button>
+                            </div>
+                          ) : <div style={{ marginTop: 4 }}>{t('hand.await')}</div>}
                       </div>
                     )}
                   </div>
                 ))}
-                <div ref={bottomRef} />
+                <div />
               </div>
 
               {offerOpen && (

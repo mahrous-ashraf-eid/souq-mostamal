@@ -2,8 +2,10 @@
 const B = process.env.BASE || 'http://localhost:3700';
 let pass = 0, fail = 0; const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
 const call = async (p, m = 'GET', b, tok) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) }, body: b ? JSON.stringify(b) : undefined }); let j = null; try { j = await r.json(); } catch {} return { s: r.status, j }; };
+// sign-up now needs proof of phone ownership: ask for a code, then register with it
+const codeFor = async (phone) => { const r = await call('/api/auth/otp/start', 'POST', { phone }); return (r && (r.j?.demo_code ?? r.data?.demo_code)) || null; };
 const phone = '0151' + String(Date.now()).slice(-7);
-const reg = await call('/api/auth/register', 'POST', { name: 'مستخدم استرجاع', phone, pin: '482916' });
+const reg = await call('/api/auth/register', 'POST', { name: 'مستخدم استرجاع', phone, pin: '482916' , code: await codeFor(phone) });
 ok('register 201', reg.s === 201); ok('recovery code returned once', /^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(reg.j.recovery_code || ''));
 const tok = reg.j.token;
 // unknown phone looks the same as a known one

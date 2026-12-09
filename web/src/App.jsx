@@ -44,7 +44,7 @@ function NotFound() {
   );
 }
 
-function InstallBar() {
+function InstallBar({ page }) {
   const { t } = useLang();
   const [ev, setEv] = React.useState(null);
   React.useEffect(() => {
@@ -53,9 +53,21 @@ function InstallBar() {
     window.addEventListener('beforeinstallprompt', on);
     const done = () => setEv(null);
     window.addEventListener('appinstalled', done);
-    return () => { window.removeEventListener('beforeinstallprompt', on); window.removeEventListener('appinstalled', done); };
+    // A fixed banner always covers the bottom strip of the viewport, and on a tablet that strip holds
+    // real content (the first row of cards). It goes away as soon as the person starts reading.
+    const onScroll = () => {
+      if (window.scrollY > 80) { sessionStorage.setItem('souq_pwa_scrolled', '1'); setEv(null); }
+    };
+    if (sessionStorage.getItem('souq_pwa_scrolled')) setEv(null);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => { window.removeEventListener('beforeinstallprompt', on); window.removeEventListener('appinstalled', done); window.removeEventListener('scroll', onScroll); };
   }, []);
-  if (!ev) return null;
+  // the admin console is a work surface: an "install our app" prompt on top of a moderation queue
+  // is noise for the one person using it, and it covers the buttons
+  // An inline row can never cover a field or a button; a fixed one always covers whatever is
+  // scrolling under it (it sat on the governorate field and the save button on the profile screen).
+  // The chat thread keeps its full height, so it gets no row.
+  if (!ev || page === 'admin' || location.hash.startsWith('#/chat/')) return null;
   const later = () => { sessionStorage.setItem('souq_pwa_later', '1'); setEv(null); };
   const go = async () => { try { ev.prompt(); await ev.userChoice; } catch { /* ignore */ } setEv(null); };
   return (
@@ -230,9 +242,14 @@ function Shell() {
         </nav>
         <Assistant />
         <OfflineBar />
-        <InstallBar />
         <a href="#main" className="skip-link" onClick={e => { e.preventDefault(); document.getElementById('main')?.focus(); }}>{t('a11y.skip')}</a>
-        <main className="page" id="main" tabIndex="-1">{content}</main>
+        {meta?.announcement && (
+          <div className="announcement-bar" role="status">{meta.announcement}</div>
+        )}
+        <main className="page" id="main" tabIndex="-1">
+          <InstallBar page={page} />
+          {content}
+        </main>
         <nav className="tabbar" aria-label={t('nav.menu')}>
           <a href="#/" className={page === '' ? 'active' : ''}><Ic n="home" />{t('tab.home')}</a>
           <a href="#/browse" className={page === 'browse' ? 'active' : ''}><Ic n="search" />{t('tab.browse')}</a>
@@ -245,7 +262,7 @@ function Shell() {
           <div className="container">
             <div className="footer-links"><a href="#/prices">{t('nav.prices')}</a><a href="#/safety">{t('nav.safety')}</a><a href="#/wanted">{t('nav.wanted')}</a></div>
             {meta?.store_name || t('nav.brand')}{(!meta || meta.demo_data?.present) ? ' — ' + t('footer.line') : ''}
-            {meta?.announcement && <div style={{ marginTop: 6 }}>{meta.announcement}</div>}
+
           </div>
         </footer>
       </UserCtx.Provider>

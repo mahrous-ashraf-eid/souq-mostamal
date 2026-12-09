@@ -35,6 +35,22 @@ export function imgErr(e) {
   t.dataset.fbk = '1'; t.src = IMG_PH; t.style.objectFit = 'cover';
 }
 
+// Whatever is docked at the bottom of the screen (tab bar, install bar, compare tray) sets how high
+// the toast has to sit. Measured at show time because the install bar appears after first paint.
+function dockedBottom() {
+  let h = 16;
+  for (const sel of ['.tabbar', '.install-bar', '.compare-tray']) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    // anything occupying the bottom half of the screen is in the way; the tab bar's post button
+    // is drawn 20px above the bar itself, so the bar needs that much extra clearance
+    const extra = sel === '.tabbar' ? 22 : 0;
+    if (r.height > 0 && r.top > window.innerHeight / 2) h = Math.max(h, window.innerHeight - r.top + 12 + extra);
+  }
+  return Math.round(h);
+}
+
 export function toast(msg, isErr = false) {
   let el = document.getElementById('souq-toast');
   if (!el) {
@@ -44,6 +60,11 @@ export function toast(msg, isErr = false) {
   }
   el.className = 'toast' + (isErr ? ' err' : '');
   el.textContent = msg;
+  el.style.bottom = dockedBottom() + 'px';
+  // the compare tray and the install bar can appear right after a tap that also shows a toast,
+  // so the height is measured again once the layout has settled
+  clearTimeout(el._reflow);
+  el._reflow = setTimeout(() => { el.style.bottom = dockedBottom() + 'px'; }, 250);
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = ''; el.textContent = ''; }, 3200);
 }

@@ -1,11 +1,15 @@
 // Souq red-team probe. Start the server on a throwaway DB first:
+
+// sign-up now needs proof of phone ownership: ask for a code, then register with it
+const codeFor = async (phone) => { const r = await call('/api/auth/otp/start', null, 'POST', { phone }); return (r && (r.j?.demo_code ?? r.data?.demo_code)) || null; };
+
 //   SOUQ_DB=/tmp/x.db PORT=3799 node server/seed.js --force; SOUQ_DB=/tmp/x.db PORT=3799 node server/index.js &
 //   node tests/redteam-souq.mjs
 const B = process.env.BASE || 'http://localhost:3799';
 const holes = [], seen = [];
 const rec = (n, ok, note = '') => { seen.push(n); console.log((ok ? 'BLOCKED ' : 'HOLE    ') + n + (note !== '' ? ' -> ' + note : '')); if (!ok) holes.push(n); };
 const call = async (p, tok, m = 'GET', b) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) }, body: b ? JSON.stringify(b) : undefined }); let j = null; const t = await r.text(); try { j = JSON.parse(t); } catch {} return { s: r.status, j, t }; };
-let n = 0; const reg = async (name) => { const phone = '010' + String(70000000 + (Date.now() % 1e7) + (n++)).slice(0, 8); const r = await call('/api/auth/register', null, 'POST', { name, phone, pin: '482916' }); return { tok: r.j.token, id: r.j.user.id, phone }; };
+let n = 0; const reg = async (name) => { const phone = '010' + String(70000000 + (Date.now() % 1e7) + (n++)).slice(0, 8); const r = await call('/api/auth/register', null, 'POST', { name, phone, pin: '482916' , code: await codeFor(phone) }); return { tok: r.j.token, id: r.j.user.id, phone }; };
 const meta = (await call('/api/meta')).j; const cat = meta.categories[0].id;
 const mk = async (u, extra = {}) => (await call('/api/listings', u.tok, 'POST', { title: 'اختبار سلعة', price: 1000, category_id: cat, condition: 'جيد', governorate: 'القاهرة', ...extra })).j.id;
 const A = await reg('بائع'), Bu = await reg('مشتري'), C = await reg('دخيل'), D = await reg('مشرف-وهمي');
@@ -20,7 +24,7 @@ for (const [m, p, b] of [['PUT', `/api/listings/${L}`, { title: 'مخترق' }],
 for (const p of ['/api/admin/stats', '/api/admin/reports', '/api/admin/users', '/api/admin/flagged-messages', '/api/admin/listings']) { r = await call(p, C.tok); rec('normal user GET ' + p, r.s === 403, r.s); r = await call(p); rec('anonymous GET ' + p, r.s === 401, r.s); }
 for (const [p, b] of [['/api/admin/settings', { store_name: 'hacked' }], [`/api/admin/listings/${L}/status`, { status: 'hidden' }], ['/api/admin/reports/1/resolve', {}]]) { r = await call(p, C.tok, 'POST', b); rec('normal user POST ' + p, r.s === 403, r.s); }
 r = await call('/api/me', C.tok, 'PUT', { hide_activity: true, is_admin: 1 }); const me = (await call('/api/me', C.tok)).j; rec('mass-assignment is_admin via PUT /api/me', !me.is_admin, 'is_admin=' + me.is_admin);
-r = await call('/api/auth/register', null, 'POST', { name: 'hack', phone: '01099999999', pin: '1234', is_admin: 1 }); rec('mass-assignment is_admin via register', !r.j?.user?.is_admin);
+r = await call('/api/auth/register', null, 'POST', { name: 'hack', phone: '01099999999', pin: '1234', is_admin: 1 , code: await codeFor('01099999999') }); rec('mass-assignment is_admin via register', !r.j?.user?.is_admin);
 // offers
 r = await call(`/api/listings/${L}/offers`, A.tok, 'POST', { amount: 5 }); rec('offer on own listing', r.s === 400, r.s);
 for (const [nm, amount] of [['negative offer', -1], ['zero offer', 0], ['text offer', 'abc'], ['Infinity offer', '1e999'], ['offer above cap', 1e12]]) { r = await call(`/api/listings/${L}/offers`, C.tok, 'POST', { amount }); rec(nm, r.s === 400, r.s); }
@@ -32,7 +36,9 @@ r = await call(`/api/offers/${oid}/respond`, A.tok, 'POST', { action: 'counter',
 await call(`/api/admin/listings/${L}/status`, null, 'POST', { status: 'hidden' });
 // accept replay and double deal count
 const dc = async u => (await call('/api/me', u.tok)).j.deals_completed;
-const a0 = await dc(A); r = await call(`/api/offers/${oid}/respond`, A.tok, 'POST', { action: 'accept' }); r2 = await call(`/api/offers/${oid}/respond`, A.tok, 'POST', { action: 'accept' }); rec('accept replay refused', r2.s === 400, r2.s); rec('deals_completed counted once', (await dc(A)) === a0 + 1, `${a0} -> ${await dc(A)}`);
+const a0 = await dc(A); r = await call(`/api/offers/${oid}/respond`, A.tok, 'POST', { action: 'accept' }); r2 = await call(`/api/offers/${oid}/respond`, A.tok, 'POST', { action: 'accept' }); rec('accept replay refused', r2.s === 400, r2.s); rec('accepting an offer alone does not count a deal', (await dc(A)) === a0, `${a0} -> ${await dc(A)}`);
+const cf1 = await call(`/api/offers/${oid}/confirm`, Bu.tok, 'POST', {}); const cf2 = await call(`/api/offers/${oid}/confirm`, Bu.tok, 'POST', {});
+rec('buyer confirms receipt once', cf1.s === 200 && cf2.s === 409, `${cf1.s}/${cf2.s}`); rec('confirmed deal counts once', (await dc(A)) === a0 + 1, `${a0} -> ${await dc(A)}`);
 // farming deals_completed via sold/repost cycle
 const F = await mk(A); const f0 = await dc(A); for (let i = 0; i < 6; i++) { await call(`/api/listings/${F}/sold`, A.tok, 'POST'); await call(`/api/listings/${F}/repost`, A.tok, 'POST'); } rec('sold/repost cycle does not farm deals_completed', (await dc(A)) <= f0, `${f0} -> ${await dc(A)}`);
 // ratings
@@ -69,7 +75,7 @@ r = await call('/api/listings', C.tok, 'POST', { title: '<img src=x onerror=aler
 r = await call('/api/me', 'x'.repeat(48)); rec('forged token', r.s === 401, r.s);
 const bad = []; for (let i = 0; i < 8; i++) bad.push((await call('/api/auth/login', null, 'POST', { phone: A.phone, pin: '000' + i })).s); rec('PIN brute force locked after 5 tries', bad.slice(5).every(s => s === 429), bad.join(','));
 r = await call('/api/auth/login', null, 'POST', { phone: { $ne: 1 }, pin: '1234' }); rec('NoSQL-style object as phone', r.s < 500 && r.s !== 200, r.s);
-r = await call('/api/auth/register', null, 'POST', { name: 'ب', phone: '01000000000', pin: '12' }); rec('weak pin refused', r.s === 400, r.s);
+r = await call('/api/auth/register', null, 'POST', { name: 'ب', phone: '01000000000', pin: '12' , code: await codeFor('01000000000') }); rec('weak pin refused', r.s === 400, r.s);
 // settings
 const ADM = (await call('/api/auth/login', null, 'POST', { phone: process.env.ADMIN_PHONE || '01000000000', pin: process.env.ADMIN_PIN || '0000' }));
 if (ADM.j?.token) { r = await call('/api/admin/settings', ADM.j.token, 'POST', { featured_price: -5 }); rec('admin negative featured price', r.s === 400, r.s); r = await call('/api/admin/settings', ADM.j.token, 'POST', { store_name: 'x'.repeat(5000) }); rec('admin huge store name', r.s === 400, r.s);

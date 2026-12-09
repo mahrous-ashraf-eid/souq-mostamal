@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "note": "One list of every script in the suite. tier=required blocks a merge; tier=quarantine still runs and still reports, but a failure there does not block (see quarantine.reason/owner/exit_by).",
+  "scripts": [
+    {
+      "path": "test/run.js",
+      "tier": "required",
+      "area": "api-core"
+    },
+    {
+      "path": "tests/recovery.test.mjs",
+      "tier": "required",
+      "area": "auth-recovery"
+    },
+    {
+      "path": "tests/redteam-souq.mjs",
+      "tier": "required",
+      "area": "abuse"
+    },
+    {
+      "path": "tests/redteam-souq2.mjs",
+      "tier": "required",
+      "area": "abuse"
+    },
+    {
+      "path": "tests/redteam-souq3.mjs",
+      "tier": "required",
+      "area": "abuse"
+    },
+    {
+      "path": "tests/ratelimit-guard.test.mjs",
+      "tier": "required",
+      "area": "abuse"
+    },
+    {
+      "path": "tests/p0-hardening.test.mjs",
+      "tier": "required",
+      "area": "hardening"
+    },
+    {
+      "path": "tests/symbolic-handover.test.mjs",
+      "tier": "required",
+      "area": "symbolic"
+    },
+    {
+      "path": "tests/mobile-api.test.mjs",
+      "tier": "required",
+      "area": "mobile-api"
+    },
+    {
+      "path": "tests/mobile-otp.test.mjs",
+      "tier": "required",
+      "area": "mobile-api"
+    },
+    {
+      "path": "tests/messaging.test.mjs",
+      "tier": "required",
+      "area": "messaging"
+    },
+    {
+      "path": "tests/refresh.test.mjs",
+      "tier": "required",
+      "area": "auth-tokens"
+    },
+    {
+      "path": "tests/no-demo-code.test.mjs",
+      "tier": "required",
+      "area": "guards"
+    },
+    {
+      "path": "tests/migrations.test.mjs",
+      "tier": "required",
+      "area": "data"
+    },
+    {
+      "path": "tests/migration-upgrade.test.mjs",
+      "tier": "required",
+      "area": "data"
+    },
+    {
+      "path": "tests/money-guards.test.mjs",
+      "tier": "required",
+      "area": "money"
+    },
+    {
+      "path": "tests/backup.test.mjs",
+      "tier": "required",
+      "area": "data"
+    },
+    {
+      "path": "tests/retention.test.mjs",
+      "tier": "required",
+      "area": "data"
+    },
+    {
+      "path": "tests/soft-delete.test.mjs",
+      "tier": "required",
+      "area": "listings"
+    },
+    {
+      "path": "tests/soft-delete-live.test.mjs",
+      "tier": "required",
+      "area": "listings"
+    },
+    {
+      "path": "tests/register-ownership.test.mjs",
+      "tier": "required",
+      "area": "auth"
+    },
+    {
+      "path": "tests/symbolic-abuse.test.mjs",
+      "tier": "required",
+      "area": "symbolic"
+    },
+    {
+      "path": "tests/spend-store.test.mjs",
+      "tier": "required",
+      "area": "money"
+    },
+    {
+      "path": "tests/wa-webhook.test.mjs",
+      "tier": "required",
+      "area": "messaging"
+    },
+    {
+      "path": "tests/admin-audit-2fa.test.mjs",
+      "tier": "required",
+      "area": "admin"
+    },
+    {
+      "path": "tests/type-change-review.test.mjs",
+      "tier": "required",
+      "area": "admin"
+    },
+    {
+      "path": "tests/profile-notify.test.mjs",
+      "tier": "required",
+      "area": "profile"
+    },
+    {
+      "path": "tests/mobile-refresh.test.mjs",
+      "tier": "quarantine",
+      "area": "mobile-api",
+      "quarantine": {
+        "reason": "needs the app's own node_modules (it compiles mobile/rn/src/api.ts); the verify job installs only the server dependencies",
+        "owner": "frontend",
+        "exit_by": "2026-12-23",
+        "fix": "either skip with an explicit SKIP line when SOUQ_APP_DIR is missing, or move the app repo into CI and flip the tier back to required"
+      }
+    }
+  ]
+}

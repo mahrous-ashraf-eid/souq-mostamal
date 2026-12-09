@@ -4,6 +4,7 @@ import { UserCtx } from '../App.jsx';
 import { ListingCard, Empty, Spinner, StatusPill, offerStatusLabel, Avatar, Stars, toast, nav } from '../ui.jsx';
 import { useLang, govName } from '../i18n.jsx';
 import { LineChart } from './Charts.jsx';
+import ProfilePanel from './Profile.jsx';
 
 export default function My({ tab }) {
   const { user, refreshUser } = useContext(UserCtx);
@@ -33,27 +34,34 @@ export default function My({ tab }) {
 
   return (
     <div className="container">
-      <div className="panel" style={{ margin: '20px 0', display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
-        <Avatar name={user.name} />
-        <div style={{ flex: 1 }}>
-          <h2 style={{ margin: 0 }}>{user.name}</h2>
-          <Stars value={user.rating_avg} count={user.rating_count} />
-          <div style={{ fontSize: '.82rem', color: 'var(--muted)' }}>
-            📍 {govName(user.governorate, lang) || '—'} · {user.deals_completed} {tr('ld.deals')} · {tr('ld.member')} {timeAgo(user.member_since)}
+      <div className="panel my-head">
+        <div className="my-head-row">
+          <a href="#/my/profile" className="my-head-avatar" aria-label={tr('my.tab.profile')} title={tr('my.tab.profile')} style={{ display: 'block' }}>
+            {user.avatar ? <img src={user.avatar} alt="" style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }} /> : <Avatar name={user.name} />}
+          </a>
+          <div className="my-head-main">
+            <h2>{user.name}</h2>
+            <Stars value={user.rating_avg} count={user.rating_count} />
           </div>
+          <a href="#/post" className="btn btn-primary my-head-cta">{tr('my.newAd')}</a>
         </div>
-        <a href="#/post" className="btn btn-primary">{tr('my.newAd')}</a>
+        <div className="my-head-meta">
+          📍 {govName(user.governorate, lang) || '—'} · {user.deals_completed} {tr('ld.deals')} · {tr('ld.member')} {timeAgo(user.member_since)}
+        </div>
       </div>
 
-      <div className="panel" style={{ margin: '0 0 20px', padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 10 }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: '.88rem', fontWeight: 700 }}>
+      {/* the profile form sits directly under the header: it is the screen, not a panel among panels */}
+      {t === 'profile' && <div style={{ margin: '0 0 20px' }}><ProfilePanel /></div>}
+
+      <div className="panel my-toggle">
+        <label>
           <input type="checkbox" checked={!!user.hide_activity} onChange={async e => {
             await api('/api/me', { method: 'PUT', body: { hide_activity: e.target.checked } }).catch(() => {});
             refreshUser();
           }} />
           🔒 {tr('my.hideActivity')}
         </label>
-        <span style={{ fontSize: '.76rem', color: 'var(--muted)' }}>{tr('my.hideActivityHint')}</span>
+        <span className="my-toggle-hint">{tr('my.hideActivityHint')}</span>
       </div>
 
       <SecurityPanel tr={tr} />
@@ -91,6 +99,7 @@ export default function My({ tab }) {
         <button className={t === 'wanted' ? 'active' : ''} onClick={() => nav('/my/wanted')}>{tr('my.tab.wanted')}</button>
         <button className={t === 'rentals' ? 'active' : ''} onClick={() => nav('/my/rentals')}>{tr('my.tab.rentals')}</button>
         <button className={t === 'stats' ? 'active' : ''} onClick={() => nav('/my/stats')}>{tr('my.tab.stats')}</button>
+        <button className={t === 'profile' ? 'active' : ''} onClick={() => nav('/my/profile')}>{tr('my.tab.profile')}</button>
         <button className={t === 'account' ? 'active' : ''} onClick={() => nav('/my/account')}>{tr('my.tab.account')}</button>
       </div>
 
@@ -199,6 +208,10 @@ function MyOffers({ me }) {
     const v = prompt(t('ch.counterPrompt'));
     if (v && Number(v) > 0) respond(id, 'counter', { counter_amount: Number(v) });
   };
+  const confirmReceipt = async (id) => {
+    try { await api(`/api/offers/${id}/confirm`, { method: 'POST', body: {} }); toast(t('hand.confirmed')); load(); }
+    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+  };
 
   return (
     <div>
@@ -209,18 +222,18 @@ function MyOffers({ me }) {
       </div>
       {shown.length === 0 ? <Empty icon="🤝" text={t('my.emptyOffers')} /> : (
     <div className="table-wrap">
-      <table className="table">
+      <table className="table offers-table">
         <thead><tr><th>{t('my.th.listing')}</th><th>{t('my.th.offer')}</th><th>{t('my.th.fromto')}</th><th>{t('my.th.status')}</th><th>{t('my.th.actions')}</th></tr></thead>
         <tbody>
           {shown.map(o => (
             <tr key={o.id}>
-              <td><a href={`#/listing/${o.listing_id}`}><b>{o.listing_title}</b></a>
+              <td data-label={t('my.th.listing')}><a href={`#/listing/${o.listing_id}`}><b>{o.listing_title}</b></a>
                 <div style={{ fontSize: '.75rem', color: 'var(--muted)' }}>{t('ld.offer.adPrice')} {formatPrice(o.listing_price)}</div></td>
-              <td><b>{formatPrice(o.amount)}</b>{o.counter_amount ? <div style={{ fontSize: '.78rem' }}>{t('my.counterPrice')} {formatPrice(o.counter_amount)}</div> : null}
+              <td data-label={t('my.th.offer')}><b>{formatPrice(o.amount)}</b>{o.counter_amount ? <div style={{ fontSize: '.78rem' }}>{t('my.counterPrice')} {formatPrice(o.counter_amount)}</div> : null}
                 {o.note && <div style={{ fontSize: '.75rem', color: 'var(--muted)' }}>{o.note}</div>}</td>
-              <td>{o.role === 'seller' ? t('my.from', { name: o.other_party?.name }) : t('my.to', { name: o.other_party?.name })}</td>
-              <td><span className={`offer-status ${o.status}`}>{offerStatusLabel(o.status, lang)}</span></td>
-              <td>
+              <td data-label={t('my.th.fromto')}>{o.role === 'seller' ? t('my.from', { name: o.other_party?.name }) : t('my.to', { name: o.other_party?.name })}</td>
+              <td data-label={t('my.th.status')}><span className={`offer-status ${o.status}`}>{offerStatusLabel(o.status, lang)}</span></td>
+              <td className="td-actions" data-label={t('my.th.actions')}>
                 {o.status === 'pending' && o.role === 'seller' && (
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button className="btn btn-primary btn-sm" onClick={() => respond(o.id, 'accept')}>{t('ch.accept')}</button>
@@ -230,6 +243,15 @@ function MyOffers({ me }) {
                 )}
                 {o.status === 'pending' && o.role === 'buyer' && (
                   <button className="btn btn-ghost btn-sm" onClick={() => respond(o.id, 'withdraw')}>{t('ch.withdraw')}</button>
+                )}
+                {o.status === 'accepted' && o.role === 'buyer' && !o.buyer_confirmed_at && (
+                  <button className="btn btn-primary btn-sm" onClick={() => confirmReceipt(o.id)}>{t('hand.confirmShort')}</button>
+                )}
+                {o.status === 'accepted' && !o.buyer_confirmed_at && o.role === 'seller' && (
+                  <span style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('hand.awaitShort')}</span>
+                )}
+                {o.status === 'accepted' && o.buyer_confirmed_at && (
+                  <span style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('hand.doneShort')}</span>
                 )}
               </td>
             </tr>

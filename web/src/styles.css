@@ -202,7 +202,38 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .conv-item .t { font-weight: 700; font-size: .9rem; }
 .conv-item .p { font-size: .78rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
 .unread-pill { background: var(--danger); color: #fff; border-radius: 999px; font-size: .68rem; padding: 1px 8px; margin-inline-start: auto; }
-.chat-window { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); display: flex; flex-direction: column; max-height: 70vh; }
+.chat-window { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); display: flex; flex-direction: column; height: 70vh; max-height: 70vh; }
+.table td.td-actions { white-space: nowrap; }
+/* my page header: one tidy row on a 360px phone, the name never collapses into a column */
+.my-head { margin: 20px 0; }
+.my-head-row { display: flex; gap: 10px; align-items: flex-start; flex-wrap: nowrap; }
+.my-head-avatar { flex: 0 0 auto; }
+.my-head-main { flex: 1 1 auto; min-width: 0; }
+.my-head h2 { margin: 0; font-size: 1.15rem; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.my-head-meta { margin-top: 6px; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+.my-head-cta { flex: 0 0 auto; align-self: center; }
+.my-toggle { margin: 0 0 20px; padding: 10px 14px; display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; }
+.my-toggle label { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: .88rem; font-weight: 700; flex: 0 0 auto; white-space: nowrap; }
+.my-toggle-hint { flex: 1 1 200px; min-width: 0; font-size: .76rem; color: var(--muted); }
+@media (max-width: 400px) {
+  .my-head-row { gap: 8px; }
+  .my-head h2 { font-size: 1rem; }
+  .my-head-cta { padding: 8px 10px; font-size: .8rem; }
+  .my-head-avatar .avatar { width: 40px; height: 40px; font-size: .95rem; }
+  .my-toggle-hint { flex: 1 1 100%; }
+  .my-toggle label { font-size: .82rem; gap: 6px; }
+}
+
+/* the offers table becomes one card per offer on phones, so the action button never gets clipped */
+@media (max-width: 560px) {
+  .offers-table thead { display: none; }
+  .offers-table, .offers-table tbody, .offers-table tr, .offers-table td { display: block; width: 100%; }
+  .offers-table tr { background: var(--card); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 10px; padding: 4px 0; }
+  .offers-table td { border: 0 !important; border-radius: 0 !important; padding: 6px 14px; text-align: right; white-space: normal; }
+  .offers-table td::before { content: attr(data-label); display: block; font-size: .72rem; font-weight: 800; color: var(--muted); margin-bottom: 2px; }
+  .offers-table td.td-actions { white-space: normal; }
+  .offers-table td.td-actions .btn { width: 100%; }
+}
 .chat-layout > * { min-width: 0; }
 .chat-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 @media (max-width: 640px) {
@@ -215,8 +246,10 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
   .msg img { max-width: 100% !important; }
   .chat-input input { min-width: 0; }
 }
+.chat-back { display: none; flex: 0 0 auto; min-width: 40px; min-height: 40px; }
+@media (max-width: 840px) { .chat-back { display: inline-flex; } }
 .chat-head { padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
-.chat-msgs { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.chat-msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
 .msg { max-width: 75%; padding: 9px 13px; border-radius: 14px; font-size: .93rem; }
 .msg.mine { background: var(--primary); color: #fff; align-self: flex-start; border-end-start-radius: 4px; }
 .msg.theirs { background: var(--bg); align-self: flex-end; border-end-end-radius: 4px; }
@@ -265,7 +298,9 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .toast {
   position: fixed; bottom: 22px; inset-inline-start: 50%; transform: translateX(50%);
   background: #111827; color: #fff; padding: 12px 22px; border-radius: 12px; font-weight: 700;
-  box-shadow: 0 8px 30px rgba(0,0,0,.3); z-index: 100; animation: pop .25s ease;
+  box-shadow: 0 8px 30px rgba(0,0,0,.3); z-index: 400; animation: pop .25s ease;
+  pointer-events: none; /* feedback never sits on top of something the user needs to tap */
+  max-width: calc(100vw - 24px); text-align: center;
 }
 .toast.err { background: var(--danger); }
 @keyframes pop { from { opacity: 0; transform: translate(50%, 10px); } }
@@ -372,7 +407,12 @@ html[data-theme='dark'] .install-bar { background:var(--card); border-color:var(
 
 .cmp-btn { position:absolute; top:50px; inset-inline-start:8px; width:36px; height:36px; border-radius:50%; border:0; background:rgba(255,255,255,.92); box-shadow:var(--shadow); cursor:pointer; z-index:2; font-size:1rem; display:grid; place-items:center; }
 .cmp-btn.on { background:var(--primary); }
-.compare-tray { position:fixed; bottom:78px; left:50%; transform:translateX(-50%); display:flex; gap:10px; align-items:center; background:#0f2338; color:#fff; padding:10px 14px; border-radius:999px; box-shadow:0 6px 20px rgba(0,0,0,.3); z-index:50; font-size:.85rem; }
+.compare-tray { position:fixed; bottom:78px; left:50%; transform:translateX(-50%); display:flex; gap:10px; align-items:center; background:#0f2338; color:#fff; padding:10px 14px; border-radius:999px; box-shadow:0 6px 20px rgba(0,0,0,.3); z-index:50; font-size:.85rem; max-width:calc(100vw - 20px); }
+/* On a phone the tray label wrapped one word per line and the two buttons landed on top of it.
+   One row, no wrapping, and it clears the install bar when that is on screen. */
+.compare-tray > span, .compare-tray > b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.compare-tray .btn { flex:0 0 auto; white-space:nowrap; }
+body:has(.install-bar) .compare-tray { bottom:160px; }
 .compare-tray .btn.disabled { opacity:.5; }
 .cmp-table td, .cmp-table th { vertical-align: top; min-width: 110px; }
 
@@ -440,7 +480,7 @@ html.big-text .container { max-width: 640px; }
   .tabbar a.tab-post { color: var(--muted); }
   .tabbar .dot { position: absolute; top: 2px; inset-inline-start: calc(50% + 6px); }
   .page { padding-bottom: 150px; } /* clears the tabbar AND the floating assistant launcher at page end */
-  .toast { bottom: 84px; }
+  /* .toast bottom is set in JS from the height of whatever is docked (tabbar / install bar / compare tray) */
   .compare-tray { bottom: 138px; }
   .footer { margin-bottom: 70px; }
 }
@@ -587,5 +627,41 @@ main:focus{outline:none}
 
 .install-bar { position: fixed; inset-inline: 12px; bottom: 12px; z-index: 60; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 14px; background: #fff; border: 1px solid #d9d2c0; border-radius: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.18); font-weight: 600; }
 .install-bar span { flex: 1 1 200px; }
-@media (max-width: 699px) { .install-bar { bottom: 84px; padding-inline-start: 72px; } }
+/* On a phone the banner was three lines tall (a long sentence plus two stacked buttons) and it sat
+   on top of the form's submit button. One compact row keeps it out of the way and still inside the
+   space the page already reserves above the tab bar. */
+@media (max-width: 699px) {
+  .install-bar { bottom: 84px; padding-inline-start: 72px; flex-wrap: nowrap; padding: 8px 10px; gap: 8px; }
+  .install-bar span { display: none; }
+  .install-bar .btn { flex: 0 0 auto; padding: 7px 12px; font-size: .82rem; white-space: nowrap; }
+}
+/* the install bar is fixed above the tabbar: on a phone it must not sit over the chat composer,
+   so the chat window gives it room while the messages keep scrolling inside */
+/* on a phone the chat fills the space between the header and the tabbar instead of stopping at 70vh */
+@media (max-width: 840px) { .chat-window { height: calc(100vh - 190px); max-height: calc(100vh - 190px); } }
+@media (max-width: 699px) { body:has(.install-bar) .chat-window { height: calc(100vh - 330px); max-height: calc(100vh - 330px); } }
 @media (min-width: 700px) { .install-bar { inset-inline-start: auto; max-width: 460px; } }
+/* On a tablet the banner was three lines tall and sat on top of the first row of cards: keep it to
+   one line and reserve the space it needs at the bottom of the page. */
+@media (max-width: 900px) {
+  .install-bar { flex-wrap: nowrap; padding: 8px 12px; gap: 8px; }
+  .install-bar span { display: none; }
+  .install-bar .btn { flex: 0 0 auto; padding: 7px 12px; font-size: .82rem; white-space: nowrap; }
+}
+body:has(.install-bar) .page { padding-bottom: 90px; }
+@media (min-width: 700px) { body:has(.install-bar) .page { padding-bottom: 84px; } }
+
+/* M71: the install prompt is a row inside the page, not a floating overlay. A fixed bar always
+   ends up on top of whatever is scrolling under it (it covered the governorate field and the save
+   button on the profile screen, and the chat composer). */
+.install-bar { position: static; inset: auto; bottom: auto; left: auto; right: auto; margin: 12px auto 0; max-width: 1100px; box-shadow: none; }
+body:has(.install-bar) .page { padding-bottom: 24px; }
+body:has(.install-bar) .compare-tray { bottom: 96px; }
+body:has(.install-bar) .chat-window { height: auto; max-height: none; }
+/* the row is inline now, so the sentence that explains it fits: it used to be hidden to keep the
+   floating bar one line high */
+.install-bar span { display: block; flex: 1 1 100%; font-weight: 600; }
+@media (min-width: 700px) { .install-bar span { flex: 1 1 auto; } }
+
+/* announcement strip: under the header, above the content, one thin line */
+.announcement-bar { background: var(--accent-soft, #fdf3d8); color: var(--text, #2b2b2b); border-bottom: 1px solid var(--border, #e6e0d6); font-size: .82rem; font-weight: 600; text-align: center; padding: 6px 12px; line-height: 1.35; }
