@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { freePort } from './free-port.mjs';
+import { freePort } from '../test/helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
 const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
@@ -60,7 +60,9 @@ try {
     const rightCode = await codeFor('01111110003');
     for (let i = 0; i < 5; i++) await call('/api/auth/register', 'POST', { name: 'محتال', phone: '01111110003', pin: '482916', code: '0001' });
     const afterBurn = await call('/api/auth/register', 'POST', { name: 'صاحب الرقم', phone: '01111110003', pin: '482916', code: rightCode });
-    ok('five wrong guesses kill the code', afterBurn.s !== 201, JSON.stringify(afterBurn.j));
+    // `!== 201` accepted a 500 or a 429 as proof the code died. The code row is deleted on the fifth
+    // wrong guess, so the right code then answers exactly "wrong code" - that is the behaviour claimed.
+    ok('five wrong guesses kill the code: the right code then answers wrong code', afterBurn.s === 400 && afterBurn.j?.error === 'wrong code', JSON.stringify(afterBurn.j));
 
     // 5) the real owner, with the code sent to their own phone
     const goodCode = await codeFor(p1);
@@ -95,4 +97,7 @@ try {
 }
 
 console.log(`${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

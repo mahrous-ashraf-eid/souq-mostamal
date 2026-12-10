@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { formatPrice, imageUrl, type Listing } from '../src/api';
+import { FavoriteHeart } from './FavoriteHeart';
 import { colors, fonts, radius, shadow, space } from '../src/theme';
 
 const Fallback = ({ height }: { height?: number }) => (
@@ -27,6 +28,8 @@ export function ListingCard({ listing, onPress }: { listing: Listing; onPress?: 
       <View>
         {uri ? <Image source={{ uri }} style={styles.image} resizeMode="cover" /> : <Fallback />}
         {listing.featured ? <Badge /> : null}
+        {/* The heart is on every card, signed in or not: the site keeps it and takes the tap to sign-in. */}
+        <FavoriteHeart listingId={listing.id} isFavorite={listing.is_favorite} />
       </View>
       <View style={styles.body}>
         <Text style={styles.price} numberOfLines={1}>{formatPrice(listing)}</Text>
@@ -65,6 +68,7 @@ export function FeaturedCard({
         <Fallback height={imageHeight} />
       )}
       <Badge />
+      <FavoriteHeart listingId={listing.id} isFavorite={listing.is_favorite} />
       <View style={styles.featuredBody}>
         <Text style={styles.price} numberOfLines={1}>{formatPrice(listing)}</Text>
         <Text style={styles.featuredTitle} numberOfLines={2}>{listing.title}</Text>

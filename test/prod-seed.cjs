@@ -10,5 +10,8 @@ const run = (env, ms) => new Promise((res) => { let out = ''; const p = spawn('n
   ok('1 user, admin', d.prepare('SELECT count(*) c FROM users WHERE is_admin=1').get().c === 1 && d.prepare('SELECT count(*) c FROM users').get().c === 1);
   ok('PIN stored hashed', /^s1:/.test(d.prepare('SELECT pin FROM users').get().pin));
   ok('no listings, categories present', d.prepare('SELECT count(*) c FROM listings').get().c === 0 && d.prepare('SELECT count(*) c FROM categories').get().c > 5);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
   fs.rmSync(dir, { recursive: true, force: true }); console.log(pass + ' pass ' + fail + ' fail'); process.exit(fail ? 1 : 0);
 })();

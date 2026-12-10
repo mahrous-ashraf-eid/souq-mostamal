@@ -13,7 +13,12 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const holes = []; let total = 0;
-const rec = (n, ok, note = '') => { total++; console.log((ok ? 'PASS ' : 'HOLE ') + n + (note !== '' ? ' -> ' + note : '')); if (!ok) holes.push(n); };
+// Converted to the suite's assertion helper. Why it could not just take a stored floor: the harness sets an
+// unmarked entry's stated count to zero when the script prints its lines, so `assertions: 10` in suite.json
+// measured 0 and the entry went red for the wrong reason. Through the helper the printed lines and the
+// count come from the same call, and the floor is real.
+import gate from '../test/helpers/assert.cjs';
+const rec = (n, ok, note = '') => { total++; const good = gate.assertion(n, ok, note !== '' ? ' -> ' + note : ''); if (!good) holes.push(n); };
 
 const freePort = () => new Promise((resolve, reject) => {
   const srv = net.createServer();
@@ -125,5 +130,6 @@ try {
   try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { }
 }
 
-console.log(`\n${total - holes.length} of ${total} checks passed`);
+// The number the harness compares against the stored floor, printed by the helper rather than typed.
+gate.report();
 if (holes.length) { console.error('HOLES: ' + holes.join(' | ')); process.exit(1); }

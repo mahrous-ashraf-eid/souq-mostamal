@@ -69,9 +69,11 @@ test('a deleted account disappears at once, is anonymised, and keeps its rows fo
   assert.equal(u.name, DELETED_USER_LABEL);
   assert.ok(u.phone.startsWith('deleted:1:'), 'the phone number must not stay on a deleted account');
   assert.ok(u.deleted_at);
-  // the listing row is still there, hidden, so the grace window can be undone
+  // the listing row is still there and out of the feed, so the grace window can be undone.
+  // Migration 13 renamed the soft-deleted state from 'hidden' to 'deleted': 'hidden' now means
+  // "held back by moderation or the owner", 'deleted' means "soft-deleted, waiting for purge".
   const l = d.prepare('SELECT status, deleted_at FROM listings WHERE id=1').get();
-  assert.equal(l.status, 'hidden');
+  assert.equal(l.status, 'deleted');
   assert.ok(l.deleted_at);
   assert.equal(d.prepare('SELECT COUNT(*) n FROM sessions WHERE user_id=1').get().n, 0);
   assert.equal(d.prepare('SELECT COUNT(*) n FROM refresh_tokens WHERE user_id=1 AND revoked_at IS NULL').get().n, 0);

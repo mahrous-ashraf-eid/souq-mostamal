@@ -29,6 +29,9 @@ export default function Compare() {
               <td key={r.id}>
                 {r.image && <img src={r.image} alt={r.title} onError={imgErr} style={{ width: '100%', maxWidth: 160, aspectRatio: '4/3', objectFit: 'cover', borderRadius: 10 }} />}
                 <div><a href={`#/listing/${r.id}`}><b>{r.title}</b></a></div>
+                {/* The flag rides with the title, above the price row: a comparison is where someone decides,
+                    and the notice only exists on the detail page you have not opened yet. */}
+                {r.risky ? <div style={{ color: 'var(--danger)', fontWeight: 700, fontSize: '.78rem', marginTop: 2 }}>{t('card.risky')}</div> : null}
               </td>))}</tr>
             {line(t('cmp.price'), r => <b style={{ color: r.price === minPrice ? 'var(--primary)' : 'inherit' }}>{formatPrice(r.price)}{r.price === minPrice ? ' ✓' : ''}</b>)}
             {line(t('cmp.cond'), r => condName(r.condition, lang) || '—')}

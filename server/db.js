@@ -16,8 +16,22 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(CHAT_MEDIA_DIR, { recursive: true });
 
 const db = new Database(process.env.SOUQ_DB || path.join(DATA_DIR, 'souq.db'));
+// Every setting below is written out instead of left to the driver's default. The driver's defaults are
+// the same values today, which is exactly the problem: they are invisible here, so a version bump or a
+// second connection opened without them would change how the database behaves with nothing to diff.
+//   WAL           one writer, many readers, and a commit does not block a page read
+//   synchronous   NORMAL is the documented safe pairing with WAL: a power cut can lose the last commit,
+//                 it cannot corrupt the file. FULL costs an fsync per commit for nothing extra here.
+//   busy_timeout  a second writer (the nightly backup, the retention sweep) waits up to 5 s instead of
+//                 failing the request with SQLITE_BUSY
+//   cache_size    32 MB of page cache; the default is 2 MB, and the listings table is read on every page
+//   temp_store    sorting a feed page spills to memory rather than a temp file
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('cache_size = -32000');
+db.pragma('temp_store = MEMORY');
 
 // ---- base shape ----
 // These are the tables the app was built on. Anything added to them after the fact is a numbered
@@ -120,6 +134,9 @@ CREATE TABLE IF NOT EXISTS reports (
   reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE,
   reported_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  -- the ad title at the moment the case was opened: the case is evidence and has to stay readable on
+  -- its own, even after the listing row is gone (listing_id is ON DELETE SET NULL)
+  listing_title TEXT,
   reason TEXT NOT NULL,
   details TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'open', -- open | resolved | dismissed
@@ -343,16 +360,47 @@ export const hashToken = (t) => crypto.createHash('sha256').update(String(t)).di
   db.prepare("DELETE FROM sessions WHERE created_at < datetime('now','-30 days')").run();
 }
 
+// scryptSync blocks the event loop for the whole hash (~35ms here), so twelve concurrent sign-ins held
+// the process for 116-565ms and /api/health went from 2-7ms to 42-104ms. The async form runs on
+// libuv's threadpool instead and never blocks a request that is not waiting for it. The sync versions
+// stay for startup work (seeding, legacy migration) where nothing else is being served yet.
+// The cost of the hash is a security property, so it is written down instead of inherited: with no
+// options, crypto.scrypt uses whatever the Node default is, and "the default" cannot be reviewed,
+// cannot be raised on purpose, and can change under us with a runtime upgrade. maxmem is explicit
+// because the default is just under 128*N*r and would refuse this parameter set on a future N bump.
+export const SCRYPT_PARAMS = Object.freeze({ N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+export const SCRYPT_KEYLEN = 32;
+// How many scrypt calls this process has made. The login path must cost the same on every branch, and
+// the only way to know that without timing a busy machine is to count it here. Read by /api/meta as
+// scrypt_calls, gated on SOUQ_TEST_HARNESS the same way boot_id is: production carries nothing.
+let scryptCalls = 0;
+export const scryptCallCount = () => scryptCalls;
+const scryptAsync = (pin, salt) => new Promise((res, rej) => { scryptCalls += 1; crypto.scrypt(String(pin), salt, SCRYPT_KEYLEN, SCRYPT_PARAMS, (e, k) => (e ? rej(e) : res(k))); });
+export async function hashPinAsync(pin) {
+  const salt = crypto.randomBytes(8).toString('hex');
+  const h = (await scryptAsync(pin, salt)).toString('hex');
+  return `s1:${salt}:${h}`;
+}
+export async function verifyPinAsync(pin, stored) {
+  if (!stored) return false;
+  if (!stored.startsWith('s1:')) return String(pin) === stored; // legacy plaintext (migrated at startup)
+  const [, salt, h] = stored.split(':');
+  const calc = await scryptAsync(pin, salt);
+  const ref = Buffer.from(h, 'hex');
+  return calc.length === ref.length && crypto.timingSafeEqual(calc, ref);
+}
+
 export function hashPin(pin) {
   const salt = crypto.randomBytes(8).toString('hex');
-  const h = crypto.scryptSync(String(pin), salt, 32).toString('hex');
+  scryptCalls += 1;
+  const h = crypto.scryptSync(String(pin), salt, SCRYPT_KEYLEN, SCRYPT_PARAMS).toString('hex');
   return `s1:${salt}:${h}`;
 }
 export function verifyPin(pin, stored) {
   if (!stored) return false;
   if (!stored.startsWith('s1:')) return String(pin) === stored; // legacy plaintext (migrated at startup)
   const [, salt, h] = stored.split(':');
-  const calc = crypto.scryptSync(String(pin), salt, 32);
+  const calc = crypto.scryptSync(String(pin), salt, SCRYPT_KEYLEN, SCRYPT_PARAMS);
   const ref = Buffer.from(h, 'hex');
   return calc.length === ref.length && crypto.timingSafeEqual(calc, ref);
 }
@@ -368,7 +416,7 @@ const migrationsModule = await import('./migrations.js');
 const pending = migrationsModule.LATEST_VERSION > migrationsModule.currentVersion(db);
 let backupPath = '';
 if (pending && process.env.SOUQ_BACKUP_DIR) {
-  const { backupTo } = await import('./backup.js');
+  const { backupTo } = await import('./backup-lib.js');
   try {
     const snapshot = await backupTo(db, process.env.SOUQ_BACKUP_DIR, { keepDays: 30 });
     backupPath = snapshot.file;

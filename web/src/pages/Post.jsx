@@ -1,8 +1,11 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
-import { api, processImage, formatPrice } from '../api.js';
+import { api, processImageBlob, uploadImage, formatPrice } from '../api.js';
 import { MetaCtx, UserCtx } from '../App.jsx';
 import { Spinner, toast, nav } from '../ui.jsx';
 import { useLang, catName, govName, condName } from '../i18n.jsx';
+import { translatePostError } from '../post-errors.js';
+import { typeOptions, fixListingType } from '../post-types.js';
+import Login from './Login.jsx';
 
 // 3-step posting flow — the "simpler than OLX" priority: صوّر → سعّر → انشر
 export default function Post({ id }) {
@@ -11,20 +14,39 @@ export default function Post({ id }) {
   const { t, lang } = useLang();
   const editing = !!id;
   const [step, setStep] = useState(1);
+  // P0-1: what the server refused, per field, instead of one toast that says nothing.
+  const [errs, setErrs] = useState(null);
+  const [banner, setBanner] = useState(null);
   const [busy, setBusy] = useState(false);
   const [priceHint, setPriceHint] = useState(null);
   const [smart, setSmart] = useState(null);
   const [dupes, setDupes] = useState([]);
+  // P0-2: each picked photo uploads on its own. This holds its preview, its real progress and its
+  // retry button, so one failed image never throws away the rest of the form.
+  const [uploads, setUploads] = useState([]);
+  const [gate, setGate] = useState(false);
+  // the visitor already pressed «انشر»: once the session exists (and the waiting photos are up),
+  // the publish they asked for finishes by itself instead of making them press it again
+  const [resumePublish, setResumePublish] = useState(false);
+  const publishRef = useRef(null);
+  const filesRef = useRef(new Map());
+  // upload queue: hooks live up here, above the loading return, or the hook order changes
+  const queueRef = useRef([]);
+  const activeRef = useRef(0);
+  const mountedRef = useRef(true);
+  // Leaving the form (cancel, navigate, sign-out) must not leave an upload running for a listing that
+  // will never be published: the queue is dropped and the mounted flag stops a late response writing
+  // into state that no longer exists.
+  useEffect(() => () => { mountedRef.current = false; queueRef.current = []; }, []);
   const [form, setForm] = useState({
     category_id: '', images: [], title: '', price: '', negotiable: true,
     condition: 'جيد', description: '', governorate: '', city: '',
     listing_type: 'sale', rent_period: 'day', rent_min: '', rent_max: '', rent_deposit: '', attrs: {},
   });
 
-  useEffect(() => {
-    if (user === undefined) return;
-    if (!user) { toast(t('post.toast.login'), true); nav('/login'); return; }
-  }, [user]);
+  // P0-3: a visitor fills the whole form. Signing in is asked for at «انشر», not before the first
+  // field — and the form is never unmounted, so nothing typed is lost. The server still refuses to
+  // publish without a session; only the moment the screen asks has changed.
 
   // draft autosave (new posts only) — survives accidental close/refresh
   const DRAFT_KEY = 'souq_post_draft';
@@ -36,6 +58,7 @@ export default function Post({ id }) {
         const d = JSON.parse(raw);
         if (d && (d.title || d.category_id)) {
           setForm(f => ({ ...f, ...d }));
+          setUploads(((d.images || []).filter(u => typeof u === 'string' && u.startsWith('/uploads/'))).map((u) => ({ id: u, preview: u, status: 'done', progress: 100, path: u })));
           toast(t('post.draft.restored'));
         }
       }
@@ -64,6 +87,7 @@ export default function Post({ id }) {
         rent_min: d.rent_min ?? '', rent_max: d.rent_max ?? '', rent_deposit: d.rent_deposit ?? '',
         governorate: d.governorate, city: d.city, attrs: d.attrs || {},
       });
+      setUploads((d.images || []).map((u) => ({ id: u, preview: u, status: 'done', progress: 100, path: u })));
     }).catch((e) => {
       // 404 means the ad was deleted (by the owner on another device, or by moderation).
       // An empty form that looks editable is worse than saying so.
@@ -93,19 +117,126 @@ export default function Post({ id }) {
     return () => clearTimeout(tm);
   }, [form.title]);
 
+  // A triple-tap on «انشر» used to create three identical listings: setBusy() is async, so every
+  // click in the same tick passed the disabled check. The ref is checked synchronously instead.
+  // Kept above the early return: a hook below it made React throw #310 and blank the page.
+  const publishing = useRef(false);
+
+  useEffect(() => {
+    if (!resumePublish || !user) return;
+    if (uploads.some(u => u.status === 'waiting' || u.status === 'uploading')) return;
+    setResumePublish(false);
+    if (publishRef.current) publishRef.current();
+  }, [resumePublish, user, uploads]);
+
+  // the session arrived (the gate just signed them in): send the photos that were waiting for it
+  const flushRef = useRef(false);
+  useEffect(() => {
+    if (!user || flushRef.current) return;
+    flushRef.current = true;
+    uploads.filter(u => u.status === 'waiting').forEach(u => {
+      const f = filesRef.current.get(u.id);
+      if (f) runUpload(u.id, f);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
+
   if (!meta || user === undefined) return <Spinner />;
 
-  const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
-
-  const addImages = async (files) => {
-    const room = 8 - form.images.length;
-    const picked = [...files].slice(0, room);
-    for (const file of picked) {
-      const dataUrl = await processImage(file);
-      setForm(f => ({ ...f, images: [...f.images, dataUrl] }));
-    }
-    if (files.length > room) toast(t('post.toast.maximg'), true);
+  const set = (k, v) => {
+    setForm(f => ({ ...f, [k]: v }));
+    // the message was about the old value: drop it as soon as the person changes that field
+    setErrs(list => (list ? list.filter(x => x.field !== k && !(k === 'category_id' && x.field === 'category')) : list));
   };
+  const focusField = (field) => {
+    const el = document.querySelector(`[data-field="${field}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.focus({ preventScroll: true });
+  };
+  const FieldErr = ({ field }) => {
+    const e = errs && errs.find(x => x.field === field);
+    return e ? <div className="field-err" id={'err-' + field} role="alert">{t(e.key, e.vars)}</div> : null;
+  };
+
+  // one image at a time: compress -> upload -> keep the /uploads path in the form
+  // One question decides whether an upload may still touch anything: is this photo still on the form?
+  // filesRef is the register of picked photos - removeUpload deletes from it - so a deleted photo can
+  // never come back through a queued upload, a response that arrives late, or a retry. Before this,
+  // deleting a photo that was still queued uploaded it anyway and added its path to the listing: the
+  // screen showed three photos and the ad published with four, silently.
+  const stillWanted = (itemId) => mountedRef.current && filesRef.current.has(itemId);
+
+  const runUpload = async (itemId, file) => {
+    const upd = (patch) => {
+      if (!stillWanted(itemId)) return;
+      setUploads(list => list.map(u => (u.id === itemId ? { ...u, ...patch } : u)));
+    };
+    // a visitor has no session yet, so the bytes wait in the browser until there is one
+    if (!user) { upd({ status: 'waiting', progress: 0, error: null }); return; }
+    upd({ status: 'uploading', progress: 0, error: null });
+    try {
+      const blob = await processImageBlob(file);
+      // deleted while the photo was being compressed: do not send the bytes at all
+      if (!stillWanted(itemId)) return;
+      const saved = await uploadImage(blob, { kind: 'listing', onProgress: (p) => upd({ progress: p }) });
+      // deleted while the bytes were in flight: the upload happened, but the path is not the form's
+      if (!stillWanted(itemId)) return;
+      upd({ status: 'done', progress: 100, path: saved.url });
+      setForm(f => (f.images.includes(saved.url) ? f : { ...f, images: [...f.images, saved.url] }));
+    } catch (e) {
+      if (!stillWanted(itemId)) return;
+      // the server's own reason for this image, translated; the rest of the form is untouched
+      const tr = translatePostError(e.status, e.data, { offline: !!e.offline });
+      const one = tr.items[0];
+      upd({ status: 'failed', error: one ? t(one.key, one.vars) : t(tr.banner.key, tr.banner.vars) });
+    }
+  };
+
+  // At most two uploads in flight. Eight picked photos used to fire eight requests at once: past the
+  // proxy's rate limit (half of them answered 429) and pointless on a phone, because the server converts
+  // two images at a time anyway (SHARP_SLOTS in server/svg.js). The rest wait in this queue instead of
+  // in the network, and the seller sees the same progress bars, just honest ones.
+  const UPLOAD_IN_FLIGHT = 2;
+  const pumpQueue = () => {
+    while (activeRef.current < UPLOAD_IN_FLIGHT && queueRef.current.length) {
+      const { id, file } = queueRef.current.shift();
+      if (!stillWanted(id)) continue;               // deleted while it waited in the queue
+      activeRef.current += 1;
+      runUpload(id, file).finally(() => { activeRef.current -= 1; pumpQueue(); });
+    }
+  };
+  const enqueueUpload = (id, file) => { queueRef.current.push({ id, file }); pumpQueue(); };
+
+  const addImages = (files) => {
+    const room = 8 - uploads.length;
+    const picked = [...files].slice(0, Math.max(0, room));
+    if (files.length > room) toast(t('post.toast.maximg'), true);
+    picked.forEach((file, i) => {
+      const id = 'u' + Date.now().toString(36) + '_' + i + '_' + Math.random().toString(36).slice(2, 7);
+      filesRef.current.set(id, file);
+      setUploads(list => [...list, { id, preview: URL.createObjectURL(file), status: 'uploading', progress: 0, path: null, error: null }]);
+      enqueueUpload(id, file);
+    });
+  };
+
+  const retryUpload = (itemId) => {
+    const file = filesRef.current.get(itemId);
+    if (file) enqueueUpload(itemId, file);
+  };
+
+  const removeUpload = (itemId) => {
+    const item = uploads.find(u => u.id === itemId);
+    setUploads(list => list.filter(u => u.id !== itemId));
+    filesRef.current.delete(itemId);
+    // and out of the queue, so a photo the seller deleted is never uploaded by a worker that had not
+    // reached it yet
+    queueRef.current = queueRef.current.filter(j => j.id !== itemId);
+    if (item && item.path) setForm(f => ({ ...f, images: f.images.filter(x => x !== item.path) }));
+  };
+
+  const uploading = uploads.some(u => u.status === 'uploading');
+  const waiting = uploads.some(u => u.status === 'waiting');
 
   const step1ok = !!form.category_id;
   const donMax = meta?.donate_max || 100;
@@ -121,11 +252,12 @@ export default function Post({ id }) {
   const step3Missing = [!form.governorate ? t('lg.gov') : null].filter(Boolean);
   const step3ok = !!form.governorate;
 
-  // A triple-tap on «انشر» used to create three identical listings: setBusy() is async, so every
-  // click in the same tick passed the disabled check. The ref is checked synchronously instead.
-  const publishing = useRef(false);
   const publish = async () => {
     if (publishing.current) return;
+    // no session yet: the gate opens over the form, and the form keeps every field it has
+    if (!user) { setGate(true); return; }
+    if (uploading) { toast(t('post.img.waiting'), true); return; }
+    if (waiting) { toast(t('post.img.waiting'), true); return; }
     publishing.current = true;
     setBusy(true);
     try {
@@ -144,9 +276,20 @@ export default function Post({ id }) {
         nav(`/listing/${r.id}`);
       }
     } catch (e) {
-      toast(t('post.toast.err'), true);
+      // The server said which field, how long to wait, or why the account is stopped. Say that.
+      const tr = translatePostError(e.status, e.data, { offline: !!e.offline });
+      setErrs(tr.items.length ? tr.items : null);
+      // for field errors the summary below already says it; the banner is for the failures that have no field
+      setBanner(tr.kind === 'fields' ? null : tr.banner);
+      if (tr.items.length) {
+        const first = tr.items[0];
+        setStep(first.step);
+        setTimeout(() => focusField(first.field), 80);
+      }
     } finally { publishing.current = false; setBusy(false); }
   };
+
+  publishRef.current = publish;
 
   // M51 ready-made description templates (per category, Egyptian)
   const DESC_TEMPLATES = {
@@ -190,30 +333,54 @@ export default function Post({ id }) {
           <div className={`step-dot ${step === 3 ? 'active' : ''}`}><span className="n">3</span> {t('post.step3')}</div>
         </div>
 
+        {banner && <div className="err-banner" role="alert">{t(banner.key, banner.vars)}</div>}
+        {errs && errs.length > 0 && (
+          <div className="err-summary" role="alert">
+            <b>{t(errs.length === 1 ? 'post.err.summary1' : 'post.err.summary', { n: errs.length })}</b>
+            <ul>
+              {errs.map((x, i) => (
+                <li key={i}>
+                  <button type="button" onClick={() => { setStep(x.step); setTimeout(() => focusField(x.field), 60); }}>{t(x.key, x.vars)}</button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {step === 1 && (
           <>
-            <div className="field">
+            <div className="field" data-field="category" tabIndex={-1} aria-invalid={!!(errs && errs.some(x => x.field === 'category'))}>
               <label>{t('post.category')}</label>
               <div className="cat-row" style={{ padding: 0, display: 'flex', flexWrap: 'wrap', overflow: 'visible' }}>
                 {meta.categories.map(c => (
                   <button key={c.id} type="button"
                     className={'cat-chip' + (Number(form.category_id) === c.id ? ' active' : '')}
-                    onClick={() => setForm(f2 => ({ ...f2, category_id: c.id, attrs: {} }))}>
+                    onClick={() => setForm(f2 => ({ ...f2, category_id: c.id, attrs: {}, listing_type: fixListingType(meta.categories, c.id, f2.listing_type) }))}>
                     <span className="ic">{c.icon}</span>{catName(c, lang)}
                   </button>
                 ))}
               </div>
+              <FieldErr field="category" />
             </div>
             <div className="field">
               <label>{t('post.images')}</label>
               <div className="img-picker">
-                {form.images.map((src, i) => (
-                  <div className="img-thumb" key={i}>
-                    <img src={src} alt="" />
-                    <button type="button" onClick={() => set('images', form.images.filter((_, x) => x !== i))}>✕</button>
+                {uploads.map((u) => (
+                  <div className={'img-thumb' + (u.status === 'failed' ? ' img-thumb-failed' : '')} key={u.id}>
+                    <img src={u.preview} alt="" />
+                    {u.status === 'uploading' && (
+                      <div className="img-progress" role="progressbar" aria-label={t('post.img.uploading')}
+                        aria-valuenow={u.progress} aria-valuemin={0} aria-valuemax={100}>
+                        <span style={{ width: u.progress + '%' }} />
+                        <em>{u.progress}%</em>
+                      </div>
+                    )}
+                    {u.status === 'failed' && <div className="img-failed-badge" aria-hidden="true">!</div>}
+                    {u.status === 'waiting' && <div className="img-waiting" role="status">{t('post.img.needLogin')}</div>}
+                    <button type="button" onClick={() => removeUpload(u.id)}>✕</button>
                   </div>
                 ))}
-                {form.images.length < 8 && (
+                {uploads.length < 8 && (
                   <label className="img-add">
                     +
                     <input type="file" accept="image/*" multiple hidden
@@ -221,6 +388,16 @@ export default function Post({ id }) {
                   </label>
                 )}
               </div>
+              {uploads.some(u => u.status === 'failed') && (
+                <div className="img-errors" role="alert">
+                  {uploads.filter(u => u.status === 'failed').map(u => (
+                    <div className="img-error-row" key={u.id}>
+                      <span className="img-err">{u.error}</span>
+                      <button type="button" className="btn btn-sm img-retry" onClick={() => retryUpload(u.id)}>{t('post.img.retry')}</button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="hint">{t('post.images.hint')}</div>
             </div>
             <button className="btn btn-primary btn-block" disabled={!step1ok} onClick={() => setStep(2)}>{t('post.next')}</button>
@@ -233,7 +410,7 @@ export default function Post({ id }) {
           <div className="field">
             <label>{t('rent.typeLabel')}</label>
             <div style={{ display: 'flex', gap: 8 }}>
-              {[['sale', '🏷️ ' + t('rent.typeSale')], ['rent', '🔄 ' + t('rent.typeRent')], ['donate', t('don.type')]].map(([v, label]) => (
+              {typeOptions(meta.categories, form.category_id).map(v => [v, v === 'sale' ? '🏷️ ' + t('rent.typeSale') : v === 'rent' ? '🔄 ' + t('rent.typeRent') : t('don.type')]).map(([v, label]) => (
                 <button type="button" key={v} className={'btn btn-sm ' + (form.listing_type === v ? 'btn-primary' : 'btn-ghost')}
                   onClick={() => { set('listing_type', v); if (v !== 'sale') set('negotiable', false); else set('negotiable', true); }}>{label}</button>
               ))}
@@ -243,9 +420,10 @@ export default function Post({ id }) {
           </div>
             <div className="field">
               <label>{t('post.adTitle')}</label>
-              <input value={form.title} onChange={e => set('title', e.target.value)} maxLength={80}
+              <input value={form.title} onChange={e => set('title', e.target.value)} maxLength={80} data-field="title" aria-invalid={!!(errs && errs.some(x => x.field === 'title'))}
                 placeholder={cat ? `${t('post.titleExample')}${cat.icon} ...` : t('post.titlePh')} />
               <div className="hint">{form.title.length}/80</div>
+              <FieldErr field="title" />
               {!editing && dupes.length > 0 && (
                 <div style={{ marginTop: 6, padding: '8px 10px', border: '1.5px dashed #d97706', borderRadius: 10, fontSize: '.8rem', background: '#fffbeb' }}>
                   <b>{t('post.dupe.warn')}</b>
@@ -265,7 +443,10 @@ export default function Post({ id }) {
             </div>
             <div className="field">
               <label>{form.listing_type === 'rent' ? t('rent.rateLabel', { per: t('rent.per.' + form.rent_period) }) : form.listing_type === 'donate' ? t('don.priceLabel', { max: String(meta?.donate_max || 100) }) : t('post.price')}</label>
-              <input type="number" min={form.listing_type === 'donate' ? 1 : 0} max={form.listing_type === 'donate' ? (meta?.donate_max || 100) : undefined} value={form.price} onChange={e => set('price', e.target.value)} placeholder={form.listing_type === 'donate' ? '50' : '0'} />
+              <input type="number" min={form.listing_type === 'donate' ? 1 : 0} max={form.listing_type === 'donate' ? (meta?.donate_max || 100) : undefined} value={form.price} onChange={e => set('price', e.target.value)} placeholder={form.listing_type === 'donate' ? '50' : '0'} data-field="price" aria-invalid={!!(errs && errs.some(x => x.field === 'price' || x.field === 'donate_price'))} />
+              <FieldErr field="price" />
+              <FieldErr field="donate_price" />
+              <FieldErr field="listing_type" />
               {priceHint && priceHint.avg ? (
                 <div style={{ fontSize: '.78rem', color: 'var(--muted)', marginTop: 4 }}>{'💡 ' + String(t('post.priceHint', { cat: String(priceHint.catName || ''), avg: String(formatPrice(priceHint.avg)), count: String(priceHint.count) }))}</div>
               ) : null}
@@ -364,10 +545,11 @@ export default function Post({ id }) {
           <>
             <div className="field">
               <label>{t('post.gov')}</label>
-              <select value={form.governorate} onChange={e => set('governorate', e.target.value)}>
+              <select value={form.governorate} onChange={e => set('governorate', e.target.value)} data-field="governorate" aria-invalid={!!(errs && errs.some(x => x.field === 'governorate'))}>
                 <option value="">{t('post.govPh')}</option>
                 {meta.governorates.map(g => <option key={g} value={g}>{govName(g, lang)}</option>)}
               </select>
+              <FieldErr field="governorate" />
             </div>
             <div className="field">
               <label>{t('post.city')}</label>
@@ -386,13 +568,25 @@ export default function Post({ id }) {
             {!step3ok && <div className="hint" role="status">{t('post.missing').replace('%fields', step3Missing.join('، '))}</div>}
             <div style={{ display: 'flex', gap: 8 }}>
               <button className="btn btn-ghost" onClick={() => setStep(2)}>{t('post.prev')}</button>
-              <button className="btn btn-primary" style={{ flex: 1 }} disabled={!step3ok || busy} onClick={publish}>
-                {busy ? t('post.publishing') : editing ? t('post.saveBtn') : t('post.publishBtn')}
+              <button className="btn btn-primary" style={{ flex: 1 }} disabled={!step3ok || busy || uploading} onClick={publish}>
+                {busy ? t('post.publishing') : uploading ? t('post.img.uploading') : editing ? t('post.saveBtn') : t('post.publishBtn')}
               </button>
             </div>
           </>
         )}
       </div>
+      {gate && (
+        <div className="gate-back" role="dialog" aria-modal="true" aria-label={t('post.gate.title')}>
+          <div className="gate-card">
+            <div className="gate-head">
+              <b>{t('post.gate.title')}</b>
+              <button type="button" className="gate-x" aria-label={t('post.gate.close')} onClick={() => setGate(false)}>✕</button>
+            </div>
+            <p className="hint">{t('post.gate.hint')}</p>
+            <Login onDone={() => { setGate(false); setResumePublish(true); }} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

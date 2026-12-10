@@ -10,6 +10,7 @@ const TIMEOUT = Number(process.env.SOUQ_PUSH_TIMEOUT_MS || 5000);
 export const pushConfigured = () => !!(URL_ && KEY);
 
 // index.js installs the lookup so this module never imports the database (no import cycle).
+/** @type {(userId: number | string) => Array<{ token?: string }>} */
 let resolveDevices = () => [];
 export function setDeviceResolver(fn) { resolveDevices = fn; }
 

@@ -2,7 +2,17 @@
 //   node test/with-server.cjs tests/wa-webhook.test.mjs
 import crypto from 'node:crypto';
 
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+
+// without one - say so and stop rather than guess.
+
+if (!B) { console.error('tests/wa-webhook.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 const SECRET = process.env.SOUQ_WA_APP_SECRET || 'test-app-secret';
 const VERIFY = process.env.SOUQ_WA_VERIFY_TOKEN || 'test-verify-token';
 let pass = 0, fail = 0;
@@ -68,4 +78,7 @@ const empty = await post(null, { signature: sign(emptyRaw), raw: emptyRaw });
 ok('an empty notification is accepted', empty.s === 200 && empty.j?.handled === 0, JSON.stringify(empty.j));
 
 console.log(`\n${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

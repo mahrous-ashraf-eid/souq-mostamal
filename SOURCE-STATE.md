@@ -10,8 +10,27 @@ Snapshot of the working copy this team should start from. Taken on **2026-12-10 
 - Last commit in this copy: **`0241745` — "wip: p1 + mobile api"**.
 - The copy is **not clean**: 29 tracked files are modified and 40 paths are untracked (everything built
   today, including both patches, lives in the working tree, not in a commit). Lists at the bottom.
-- The app project (`/tmp/souq-app`, Expo) is a **separate folder outside this zip**; one of its test
-  files was patched earlier and the patched copy is included here as `app-tests-refresh.test.mjs`.
+- The Expo app now lives **inside this repo at `mobile/rn/`** (its own project, its own lockfile). The
+  old external folder `/tmp/souq-app` is no longer the source of truth.
+
+## Wave one (started)
+### Browse screen — `mobile/rn/app/(tabs)/browse.tsx`
+- The filter screen: category chips, governorate chips and the four sort buttons, all filled from
+  `GET /api/meta` (no list hardcoded in the app), results from `GET /api/listings` with pagination
+  («شوف إعلانات أكتر»), pull to refresh, and explicit loading / error / empty states (the empty one
+  offers «امسح الفلاتر»).
+- `src/api.ts`: the `Query` type now covers every filter the server accepts (`category`, `governorate`,
+  `condition`, `min`, `max`, `page`), `Meta` carries `categories`/`governorates`/`conditions`, and
+  `Listing` carries the `category_id` the API already returned.
+- `mobile/rn/tests/browse.test.mjs` — 16 assertions against a live seeded server: the chips come from
+  meta, the first page loads, every card has the fields it renders, a category filter returns only that
+  category and narrows the count, a governorate filter returns only that governorate, both sorts are
+  really sorted, page 2 does not repeat page 1, a query with no hits returns zero, an over-long query is
+  refused.
+- `journey/run-app-browse.mjs` — serves the app's web export from the real server, opens it at 390px,
+  taps a category (35 إعلان → 2 إعلان), taps a governorate with no listings (empty state), and captures
+  `/downloads/app-browse-390.png`, `app-browse-filtered-390.png`, `app-browse-empty-390.png`. Zero
+  console errors, zero failed requests, no horizontal overflow.
 
 ## Wave-zero patches merged in this snapshot
 ### Architect (data / migrations)
@@ -85,11 +104,13 @@ Snapshot of the working copy this team should start from. Taken on **2026-12-10 
   `reports/junit.xml` and `reports/summary.json` written.
 - `npm run test:stability` → **3 invocations x 4 full runs = 12 runs, 12 green, 0 failures**, slowest
   run 46s.
+- App (`mobile/rn`): `tsc --noEmit` clean, `expo export --platform web` ok, `node tests/refresh.test.mjs`
+  **8 passed**, `node tests/browse.test.mjs` **16 passed**.
+- Repo `lint` after adding the mobile CI job and the app: **24 passed, 0 failed**.
 
 ## Not merged / still open
 - Nothing above is committed; the whole list is working-tree state.
-- **Stray file:** `tmp-introspect.mjs` at the repo root is a leftover scratch script and should be
-  deleted (it is not imported anywhere).
+- Stray scratch scripts `cols.mjs` and `tmp-introspect.mjs` were deleted from the repo root.
 - **Open bug (not reproduced reliably yet):** in one browser journey the buyer's chat page rendered
   blank right after the seller accepted an offer (the script found no `main`). Not confirmed as a
   real app bug; needs a dedicated run.
@@ -125,7 +146,7 @@ web/src/  App.jsx api.js ui.jsx i18n.jsx styles.css Assistant.jsx
 test/     with-server.cjs run.js stability.mjs guards.mjs suite.json free-port.mjs
 tests/    *.test.mjs + fixtures/legacy-v1.0.10.sqlite (the committed upgrade snapshot)
 journey/  harness.mjs + run-*.mjs (browser journeys)
-mobile/   Capacitor wrapper
+mobile/   Capacitor wrapper (rn/ = the Expo app: app/, src/, components/, assets/, tests/)
 docs/     APP-NOTES, MOBILE-API, migrations.md, quality-gates.md, backup.md …
 .github/  workflows/ci.yml, workflows/nightly.yml
 ```
@@ -144,4 +165,4 @@ Untracked (40): `.github/`, `.nvmrc`, `SOURCE-STATE.md`, `docs/backup.md`, `docs
 `docs/quality-gates.md`, `journey/`, `server/{backup,messaging,migrations,money,retention,schema-check,spend-store,totp}.js`,
 `test/{guards,stability}.mjs`, `test/suite.json`,
 `tests/{admin-audit-2fa,backup,messaging,migration-upgrade,migrations,mobile-refresh,money-guards,no-demo-code,profile-notify,refresh,register-ownership,retention,soft-delete,soft-delete-live,spend-store,symbolic-abuse,type-change-review,wa-webhook}.test.mjs`,
-`tests/fixtures/legacy-v1.0.10.sqlite`, `tmp-introspect.mjs`, `web/src/pages/Profile.jsx`.
+`tests/fixtures/legacy-v1.0.10.sqlite`, `web/src/pages/Profile.jsx`, `mobile/rn/`, `journey/run-app-browse.mjs`.

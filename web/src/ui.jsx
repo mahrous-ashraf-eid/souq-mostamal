@@ -60,6 +60,16 @@ export function toast(msg, isErr = false) {
   }
   el.className = 'toast' + (isErr ? ' err' : '');
   el.textContent = msg;
+  // A visible ✕ that clears the toast on the first tap. It used to sit over whatever card was at the bottom
+  // of the page and could not be dismissed at all, so a phone user read the page through it for 3.2s. The
+  // pill stays pointer-events:none (see .toast) so only this button takes a tap, never the card underneath.
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.className = 'toast-x';
+  x.textContent = '✕';
+  x.setAttribute('aria-label', 'اقفل التنبيه');
+  x.addEventListener('click', () => { clearTimeout(toastTimer); el.className = ''; el.textContent = ''; });
+  el.appendChild(x);
   el.style.bottom = dockedBottom() + 'px';
   // the compare tray and the install bar can appear right after a tap that also shows a toast,
   // so the height is measured again once the layout has settled
@@ -123,6 +133,11 @@ export function ListingCard({ l, onFav }) {
         else toast(r.added ? t('cmp.added') : t('cmp.removed'));
       }} title={t('cmp.add')} aria-label={t('cmp.add')}><span aria-hidden="true">⚖️</span></button>
       {l.status === 'sold' ? <span className="flag sold">{t('card.sold')}</span> : l.listing_type === 'rent' ? <span className="flag rent">{t('rent.badge')}</span> : l.listing_type === 'donate' ? <span className="flag donate">{t('don.badge')}</span> : l.featured ? <span className="flag">{t('card.featured')}</span> : null}
+      {/* The scam flag, drawn outside that chain on purpose: it has to appear on every card whatever else the
+          card is, and a chain drops it the moment the listing is also sold, rented or promoted - which is
+          exactly when a stranger is most likely to be looking. Visible text, not a `title=`: no hover on a
+          phone, and the flag is a warning, not a detail. */}
+      {l.risky ? <span className="flag risky">{t('card.risky')}</span> : null}
       {l.image ? <img className="card-img" src={l.image} alt={l.title} loading="lazy" onError={imgErr} />
         : <div className="card-img" style={{ display: 'grid', placeItems: 'center', color: 'var(--muted)' }}>{t('card.noimg')}</div>}
       <div className="card-body">

@@ -7,4 +7,7 @@ let fail = 0, pass = 0;
 for (const q of ['page=1e308', 'page=99999999999999999999', 'page=-5', 'page=abc', 'page=2.7', 'seller=abc', 'category_id=1e999', 'q=%00']) {
   const r = await fetch('http://127.0.0.1:3792/api/listings?' + q); (r.status < 500 ? pass++ : (fail++, console.log('FAIL', q, r.status)));
 }
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 p.kill(); fs.rmSync(dir, { recursive: true, force: true }); console.log(pass + ' pass ' + fail + ' fail'); process.exit(fail ? 1 : 0);

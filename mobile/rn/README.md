@@ -40,11 +40,14 @@ EXPO_PUBLIC_API_BASE=http://192.168.1.20:3700 npm start
 | Arabic RTL | done |
 | Home: featured carousel (one card per snap stop, 14 px peek of the next), latest listings grid, debounced search, pull to refresh, loading / error / empty states | done, wired to `GET /api/listings` |
 | Listing details: photo gallery with paging + counter, price in the site's wording (السعر عند الاتفاق / بسعر رمزي / إيجار بالشهر), seller card with the verified and trusted badges, rating, deals, activity, description, category specs with the server's Arabic labels, location, and the sold/unavailable state | done, wired to `GET /api/listings/:id` |
-| Contact actions (chat, make an offer) | buttons are there, but they need a signed-in account: the app has no sign-in yet, so they explain that instead of pretending |
-| Everything else (login, sell, chat, notifications) | not started |
+| Sign-in: phone + 4-digit code (`POST /api/auth/otp/start`, `/confirm`), name on first sign-in, session kept in the keychain (localStorage on web) with a silent refresh; a stored session the server cannot confirm (offline, 503) shows a retry card instead of signing the person out, and keeps the credentials so no new code is needed | done |
+| Sell: publish a listing with up to four photos, category/governorate/condition from `/api/meta` | done, wired to `POST /api/listings` + `/api/uploads` |
+| Chat: the thread list and one conversation, send and mark read | done, wired to `/api/conversations` |
+| Offers («عروضي», opened from حسابي): every offer the account made or received, with the actions the server allows on each row (accept / counter / decline / withdraw / confirm receipt), an older deal shown read-only, and loading, empty, retryable-error and action-in-progress states | done, wired to `GET /api/my/offers`, `POST /api/offers/:id/respond`, `/confirm` |
+| Making an offer from a listing, and offers inside the chat | not started (separate slice) |
+| Notifications | not started |
 
-Home reads only real API data. There is no mock data in the app and no dead button: cards are not
-tappable yet because the details screen does not exist.
+Every screen reads real API data. There is no mock data in the app and no dead button.
 
 ## Fonts
 

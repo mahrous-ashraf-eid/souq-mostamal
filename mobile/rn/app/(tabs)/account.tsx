@@ -4,6 +4,11 @@ import { useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../../src/auth';
+import { DEALS, countAr } from '../../src/arabic-count';
+import { unreadBadge } from '../../src/notifications-view';
+import { verifyLabel } from '../../src/verify-view';
+import { useUnread } from '../../src/unread-store';
+import SessionRetry from '../../components/SessionRetry';
 import { colors, fonts, radius, shadow, space } from '../../src/theme';
 
 const MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
@@ -17,8 +22,10 @@ function memberSince(raw?: string): string {
 
 export default function AccountScreen() {
   const router = useRouter();
-  const { ready, user, phone, signOut, needsName } = useAuth();
+  const { ready, user, phone, signOut, needsName, unverified, stale } = useAuth();
   const [busy, setBusy] = useState(false);
+  const unread = useUnread();
+  const badge = unreadBadge(unread);
 
   const doSignOut = async () => {
     if (busy) return;
@@ -41,6 +48,10 @@ export default function AccountScreen() {
       <ScrollView contentContainerStyle={styles.body}>
         {!ready ? (
           <ActivityIndicator style={{ marginTop: space(10) }} color={colors.navy} />
+        ) : unverified || stale ? (
+          // A stored session the server has not confirmed, or one that lost its verification mid-use: not a
+          // sign-out, and nothing private on screen while the app cannot confirm who is asking.
+          <SessionRetry testID="account-unverified" />
         ) : !user ? (
           <View style={styles.card}>
             <View style={styles.circle}>
@@ -48,7 +59,7 @@ export default function AccountScreen() {
             </View>
             <Text style={styles.cardTitle}>مسجلتش دخول</Text>
             <Text style={styles.cardNote}>
-              سجل دخولك برقم الموبايل عشان تحفظ إعلاناتك وتتكلم مع البائعين.
+              سجل دخولك برقم الموبايل عشان تكلم البائعين وتتابع عروضك.
             </Text>
             <Pressable style={styles.primaryBtn} onPress={() => router.push('/login')} accessibilityRole="button">
               <Text style={styles.primaryText}>تسجيل الدخول</Text>
@@ -76,7 +87,7 @@ export default function AccountScreen() {
                   </View>
                 ) : null}
                 <View style={styles.row}>
-                  <Text style={styles.rowValue}>{user.verified ? 'متأكد' : 'مش متأكد'}</Text>
+                  <Text style={styles.rowValue} testID="account-verify-word">{verifyLabel(user.verified)}</Text>
                   <Text style={styles.rowLabel}>الرقم</Text>
                 </View>
                 {memberSince(user.member_since) ? (
@@ -86,18 +97,101 @@ export default function AccountScreen() {
                   </View>
                 ) : null}
                 <View style={styles.row}>
-                  <Text style={styles.rowValue}>{user.deals_completed || 0}</Text>
-                  <Text style={styles.rowLabel}>صفقات مكتملة</Text>
+                  <Text style={styles.rowValue} testID="account-deals">{countAr(user.deals_completed || 0, DEALS)}</Text>
+                  <Text style={styles.rowLabel}>الصفقات</Text>
                 </View>
               </View>
             </View>
 
-            <View style={styles.note}>
-              <Ionicons name="construct-outline" size={16} color={colors.muted} />
-              <Text style={styles.noteText}>
-                إعلاناتي والشات والعروض لسه مش في التطبيق. الحساب شغال، والشاشات دي جاية في الخطوات اللي بعدها.
-              </Text>
-            </View>
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/verify-phone')}
+              accessibilityRole="button"
+              accessibilityLabel={user.verified ? 'تحقق الموبايل، موثّق' : 'تحقق الموبايل، مش موثّق'}
+              testID="account-verify-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>تحقق الموبايل</Text>
+              <Text style={styles.linkValue} testID="account-verify-state">{verifyLabel(user.verified)}</Text>
+              <Ionicons name="shield-checkmark-outline" size={18} color={user.verified ? colors.navy : colors.muted} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/notifications')}
+              accessibilityRole="button"
+              accessibilityLabel={badge ? `الإشعارات، ${unread} غير مقروء` : 'الإشعارات'}
+              testID="account-notifications-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>الإشعارات</Text>
+              {badge ? (
+                <View style={styles.badge} testID="account-notifications-badge">
+                  <Text style={styles.badgeText}>{badge}</Text>
+                </View>
+              ) : null}
+              <Ionicons name="notifications-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/favorites')}
+              accessibilityRole="button"
+              accessibilityLabel="المفضلة"
+              testID="account-favorites-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>المفضلة</Text>
+              <Ionicons name="heart-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/saved-searches')}
+              accessibilityRole="button"
+              accessibilityLabel="بحوث محفوظة"
+              testID="account-searches-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>بحوث محفوظة</Text>
+              <Ionicons name="bookmark-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/wanted')}
+              accessibilityRole="button"
+              accessibilityLabel="اطلبها، طلبات الناس"
+              testID="account-wanted-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>اطلبها</Text>
+              <Ionicons name="megaphone-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/offers')}
+              accessibilityRole="button"
+              accessibilityLabel="عروضي"
+              testID="account-offers-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>عروضي</Text>
+              <Ionicons name="swap-horizontal-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.linkRow, pressed ? { opacity: 0.75 } : null]}
+              onPress={() => router.push('/my-listings')}
+              accessibilityRole="button"
+              accessibilityLabel="إعلاناتي"
+              testID="account-listings-link"
+            >
+              <Ionicons name="chevron-back" size={18} color={colors.muted} />
+              <Text style={styles.linkText}>إعلاناتي</Text>
+              <Ionicons name="pricetags-outline" size={18} color={colors.navy} style={{ marginLeft: 'auto' }} />
+            </Pressable>
 
             <Pressable
               style={[styles.outlineBtn, busy && { opacity: 0.5 }]}
@@ -115,6 +209,17 @@ export default function AccountScreen() {
 }
 
 const styles = StyleSheet.create({
+  badge: {
+    minWidth: 22,
+    paddingHorizontal: 6,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: colors.gold,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: space(2),
+  },
+  badgeText: { fontFamily: fonts.bold, fontSize: 11.5, color: colors.navy },
   safe: { flex: 1, backgroundColor: colors.cream },
   header: { backgroundColor: colors.navy, paddingHorizontal: space(4), paddingVertical: space(4) },
   headerText: { fontFamily: fonts.bold, fontSize: 18, color: colors.cream, textAlign: 'right' },
@@ -178,6 +283,20 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   outlineText: { fontFamily: fonts.bold, fontSize: 14, color: colors.danger },
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space(2),
+    marginTop: space(4),
+    backgroundColor: colors.card,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.line,
+    paddingHorizontal: space(4),
+    minHeight: 52,
+  },
+  linkText: { fontFamily: fonts.bold, fontSize: 14, color: colors.navy },
+  linkValue: { fontFamily: fonts.medium, fontSize: 11.5, color: colors.muted },
   note: {
     flexDirection: 'row',
     alignItems: 'flex-start',

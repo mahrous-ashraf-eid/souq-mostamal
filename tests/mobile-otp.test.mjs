@@ -2,7 +2,12 @@
 // expiry, single use, wrong code, both rate limits, a new account, an existing account,
 // and no way to tell from the API whether a number is registered.
 //   node test/with-server.cjs tests/mobile-otp.test.mjs
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!B) { console.error('tests/mobile-otp.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 const MOCK = process.env.SOUQ_TEST_SMS_MOCK || '';
 const DB = process.env.SOUQ_DB;
 const step = (m) => console.log('· ' + m);
@@ -145,4 +150,7 @@ ok('the web toggle alone still works', webToggle.s === 200 && webToggle.j.hide_a
 
 if (db) db.close();
 console.log(`\notp: ${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

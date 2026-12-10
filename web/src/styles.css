@@ -132,6 +132,9 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .fav-btn.on { color: #b42318; }
 .flag { position: absolute; top: 8px; inset-inline-end: 8px; z-index: 2; background: var(--primary); color: #fff; font-size: .68rem; font-weight: 800; border-radius: 8px; padding: 3px 8px; }
 .flag.sold { background: #374151; color: #fff; }
+/* The scam warning sits in the opposite corner from the sold/rent/featured flag so the two never cover each
+   other, and it is a filled red chip rather than a tint: a person scanning twenty cards has to see it. */
+.flag.risky { top: 8px; inset-inline-start: 8px; inset-inline-end: auto; background: var(--danger); color: #fff; }
 
 /* badges */
 .badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 2px 10px; font-size: .75rem; font-weight: 700; }
@@ -166,6 +169,17 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .img-thumb { position: relative; border-radius: 10px; overflow: hidden; aspect-ratio: 1; border: 1px solid var(--border); }
 .img-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .img-thumb button { position: absolute; top: 4px; inset-inline-start: 4px; background: rgba(0,0,0,.55); color: #fff; border: none; border-radius: 50%; width: 24px; height: 24px; }
+/* P0-2: a photo's own upload state — progress on the thumb, retry on the thumb, never a dead form */
+.img-progress { position: absolute; inset-inline: 0; bottom: 0; height: 22px; background: rgba(0,0,0,.45); display: flex; align-items: center; }
+.img-progress span { position: absolute; inset-inline-start: 0; bottom: 0; height: 100%; background: rgba(255,255,255,.35); transition: width .15s linear; }
+.img-progress em { position: relative; font-size: 11px; font-style: normal; color: #fff; margin: 0 auto; }
+.img-thumb-failed { border-color: var(--danger, #c0392b); box-shadow: inset 0 0 0 2px rgba(192,57,43,.35); }
+.img-thumb-failed img { opacity: .45; }
+.img-failed-badge { position: absolute; inset-inline-end: 4px; bottom: 4px; width: 20px; height: 20px; border-radius: 50%; background: var(--danger, #c0392b); color: #fff; font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.img-errors { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.img-error-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; background: #fdecea; border: 1px solid #f5c6c0; border-radius: 8px; padding: 6px 8px; }
+.img-err { font-size: 12.5px; line-height: 1.35; color: #8b1d13; }
+.img-retry { padding: 4px 10px; font-size: 12px; background: #fff; color: #8b1d13; border: 1px solid #f5c6c0; border-radius: 6px; white-space: nowrap; }
 .img-add {
   aspect-ratio: 1; border: 2px dashed var(--border); border-radius: 10px; background: var(--bg);
   display: grid; place-items: center; font-size: 1.6rem; color: var(--muted); cursor: pointer;
@@ -269,6 +283,10 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .offer-status.accepted { color: var(--success); }
 .offer-status.declined, .offer-status.withdrawn { color: var(--danger); }
 .offer-status.countered { color: var(--primary); }
+/* The seller's counter waiting on the buyer: a live row with a move to make, so it is coloured like an
+   action rather than like history. Without this rule the class falls back to plain body colour and reads
+   as an answered row. */
+.offer-status.counter_pending { color: var(--accent, #b45309); font-weight: 800; }
 
 /* tables (admin) */
 .table { width: 100%; border-collapse: collapse; font-size: .88rem; }
@@ -280,8 +298,16 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 18px 0; }
 .panel.attention{border:1px solid var(--accent,#e0a31a);background:rgba(224,163,26,.1);display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 .stat { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px; text-align: center; }
+/* the sum of everything off the feed: one line, not a fourth card, so it reads as a total */
+.off-feed-total { margin: 12px 2px 18px; color: var(--muted); font-size: .85rem; }
 .stat .v { font-size: 1.6rem; font-weight: 800; color: var(--primary); }
 .stat .k { color: var(--muted); font-size: .82rem; font-weight: 700; }
+/* A count of sales whose price was never recorded: drawn as a warning, and it carries its own sentence.
+   The number on its own reads as a statistic and the large 0 beside it reads as "I sold nothing", so the
+   card has to say the two are connected without a tap — `title=` does not exist on a phone. */
+.stat.stat-warn { background: #fff7ea; border: 1px solid var(--accent); box-shadow: none; }
+.stat.stat-warn .v, .stat.stat-warn .k { color: #9a5b00; }
+.stat-warn .stat-note { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(154,91,0,.3); font-size: .72rem; font-weight: 700; color: #7c4a00; line-height: 1.35; }
 
 /* tabs */
 .tabs { display: flex; gap: 6px; border-bottom: 2px solid var(--border); margin-bottom: 16px; flex-wrap: wrap; }
@@ -299,9 +325,13 @@ a.card:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,.1
   position: fixed; bottom: 22px; inset-inline-start: 50%; transform: translateX(50%);
   background: #111827; color: #fff; padding: 12px 22px; border-radius: 12px; font-weight: 700;
   box-shadow: 0 8px 30px rgba(0,0,0,.3); z-index: 400; animation: pop .25s ease;
-  pointer-events: none; /* feedback never sits on top of something the user needs to tap */
+  /* The pill floats over whatever is at the bottom of the page, so it must not swallow a tap meant for the
+     card underneath: only the ✕ inside it takes a tap. That is also the fix for it covering content — it
+     can now be got rid of with one tap instead of sitting there for 3.2s over a card. */
+  pointer-events: none;
   max-width: calc(100vw - 24px); text-align: center;
 }
+.toast-x { pointer-events: auto; background: none; border: none; color: #fff; opacity: .75; font: inherit; font-weight: 400; padding: 0 2px; margin-inline-start: 10px; cursor: pointer; }
 .toast.err { background: var(--danger); }
 @keyframes pop { from { opacity: 0; transform: translate(50%, 10px); } }
 @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
@@ -522,7 +552,7 @@ html.big-text .container { max-width: 640px; }
 .pop-logout { display: none; }
 @media (min-width: 641px) and (max-width: 1100px) { .nav-logout { display: none; } .pop-logout { display: block; width: 100%; } }
 @media (min-width: 641px) and (max-width: 1000px) { .nav-links a, .nav-links button.link, .nav-links button { padding: 7px 8px; font-size: .84rem; } }
-@media (min-width: 641px) and (max-width: 860px) { .nav-links .nav-sec2 { display: none; } }
+@media (min-width: 641px) and (max-width: 860px) { .nav-links .nav-sec2 { display: none; } .nav-links a, .nav-links button.link, .nav-links button { padding: 7px 5px; font-size: .8rem; } }
 @media (min-width: 1001px) {
   .topnav-inner.container { max-width: 1320px; }
   .nav-links { flex-wrap: nowrap; gap: 2px; }
@@ -665,3 +695,30 @@ body:has(.install-bar) .chat-window { height: auto; max-height: none; }
 
 /* announcement strip: under the header, above the content, one thin line */
 .announcement-bar { background: var(--accent-soft, #fdf3d8); color: var(--text, #2b2b2b); border-bottom: 1px solid var(--border, #e6e0d6); font-size: .82rem; font-weight: 600; text-align: center; padding: 6px 12px; line-height: 1.35; }
+
+/* P0-1: a refused publish names the field instead of toasting «حصلت مشكلة» */
+.err-summary { border: 1px solid #e6b3ad; background: #fff4f2; color: #8a2b1f; border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; font-size: .9rem; }
+.err-summary b { display: block; margin-bottom: 6px; }
+.err-summary ul { margin: 0; padding-inline-start: 18px; }
+.err-summary li { margin: 4px 0; }
+.err-summary button { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; text-align: start; }
+.err-banner { border: 1px solid #e6b3ad; background: #fff4f2; color: #8a2b1f; border-radius: 12px; padding: 10px 14px; margin: 0 0 14px; font-size: .9rem; }
+.field-err { color: #8a2b1f; font-size: .82rem; margin-top: 4px; }
+.field [aria-invalid="true"] { border-color: #d2685a; }
+
+/* chat photo upload: its own strip, so a slow or failed photo never holds the text box */
+.chat-imgup { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin: 0 4px 6px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; }
+.chat-imgup-label { color: var(--muted); white-space: nowrap; }
+.chat-imgup-bar { position: relative; flex: 1; height: 6px; border-radius: 3px; background: rgba(0,0,0,.12); overflow: hidden; }
+.chat-imgup-bar i { display: block; height: 100%; background: var(--accent, #0f3d3e); transition: width .15s linear; }
+.chat-imgup em { font-style: normal; color: var(--muted); min-width: 34px; text-align: end; }
+.chat-imgup-failed { background: #fdecea; border-color: #f5c6c0; justify-content: space-between; }
+
+/* P0-3: the publish gate. The form stays mounted underneath, so nothing typed is lost. */
+.gate-back { position: fixed; inset: 0; z-index: 200; background: rgba(15,23,42,.55); overflow-y: auto; padding: 12px; }
+.gate-card { max-width: 460px; margin: 24px auto; background: var(--card, #fff); border-radius: 16px; padding: 14px; box-shadow: 0 20px 50px rgba(0,0,0,.25); }
+.gate-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.gate-x { border: none; background: transparent; font-size: 18px; line-height: 1; cursor: pointer; color: var(--muted); }
+.gate-card .container { padding: 0; }
+.gate-card .form-card { box-shadow: none; border: none; padding: 0; }
+.img-waiting { position: absolute; inset-inline: 0; bottom: 0; background: rgba(15,23,42,.72); color: #fff; font-size: 10.5px; text-align: center; padding: 2px 4px; }

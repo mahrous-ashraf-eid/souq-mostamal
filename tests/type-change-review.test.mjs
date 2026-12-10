@@ -1,7 +1,12 @@
 // The price-type review queue: a listing that switches between a real price and a symbolic one waits
 // for an admin, and the admin can see what it was and send it back.
 //   node test/with-server.cjs tests/type-change-review.test.mjs
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!B) { console.error('tests/type-change-review.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 let pass = 0, fail = 0;
 const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
 const call = async (p, m = 'GET', b, tok) => {
@@ -59,4 +64,7 @@ const decided = (audit.j.log || []).filter((r) => r.action === 'listing_type_dec
 ok('both decisions are in the audit log', decided.length >= 2, decided.length);
 
 console.log(`\n${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

@@ -1,6 +1,8 @@
 // Seed demo data on a fresh database. Run directly with --force to wipe + reseed.
-import db, { UPLOADS_DIR, setSetting } from './db.js';
+import db, { UPLOADS_DIR, CHAT_MEDIA_DIR, setSetting } from './db.js';
 import { writePlaceholder } from './svg.js';
+import { fileBytes, fileChecksum } from './media.js';
+import { RENT_CATEGORIES, rentAllowed } from './rent-policy.js';
 import fs from 'node:fs';
 
 export const GOVERNORATES = [
@@ -76,15 +78,26 @@ const EXTRA_LISTINGS = [
 
 // M48: rental demo listings (إيجار) — rate per period + min/max duration + deposit
 // [title, rate, slug, cond, gov, city, desc, phone, period, min, max, deposit]
+// Only vehicles/property/services can carry a rental (server/rent-policy.js), so the demo holds the
+// two real rentals and nothing else. It used to hold eight, six of them in electronics, appliances
+// and sports, inserted straight through SQL where the API's check could not see them: the form hid
+// the option and the browse page showed the ad anyway.
 const RENT_LISTINGS = [
-  ['كاميرا كانون EOS 250D للإيجار', 300, 'electronics', 'كالجديد', 'القاهرة', 'مدينة نصر', 'كاميرا DSLR مع عدسة 18-55 وبطاريتين وشاحن وشنطة. مناسبة للتصوير والمناسبات والمشاريع. الاستلام والتسليم بمعاينة.', '01110000002', 'day', 1, 14, 2000],
   ['موتوسيكل هوندا CG 125 للإيجار', 150, 'vehicles', 'جيد', 'الجيزة', 'فيصل', 'موتوسيكل بحالة ميكانيكية ممتازة، رخصة سارية. للمشاوير اليومية أو الشغل. الخوذة متاحة.', '01110000003', 'day', 2, 30, 1500],
   ['عربية هيونداي فيرنا للإيجار (من المالك)', 7000, 'vehicles', 'جيد', 'القاهرة', 'حلوان', 'فيرنا 2015 فابريكا، تكييف شغال، استهلاك بنزين ممتاز. للاستخدام الشخصي جوه القاهرة والجيزة.', '01110000002', 'week', 1, 8, 10000],
-  ['لاب توب HP Core i7 للإيجار', 1200, 'electronics', 'كالجديد', 'الجيزة', 'الهرم', 'لاب توب i7 جيل 11، رام 16، SSD — مناسب للشغل والمونتاج والبرمجة. بيتسلم بشاحن وماوس.', '01110000001', 'week', 1, 12, 3000],
-  ['غسالة توشيبا 8 كيلو للإيجار', 500, 'appliances', 'كالجديد', 'الجيزة', 'الهرم', 'غسالة فول أوتوماتيك شغالة تمام. مناسبة لفترة مؤقتة أو سكن طلبة.', '01110000001', 'month', 1, 6, 1000],
-  ['بلايستيشن 5 مع يدين ولعبتين للإيجار', 250, 'sports', 'كالجديد', 'الدقهلية', 'المنصورة', 'PS5 نسخة ديجيتال مع ذراعين ولعبتين (فيفا + لعبة مغامرات). للترفيه في الأجازات.', '01110000004', 'day', 1, 10, 2500],
-  ['ديب فريزر 5 درج للإيجار', 600, 'appliances', 'جيد', 'الإسكندرية', 'سيدي جابر', 'ديب فريزر كريازي 5 درج، تجميد ممتاز. مناسب للمناسبات أو تخزين مؤقت.', '01110000001', 'month', 1, 4, 800],
-  ['دراجة هوائية جبلية للإيجار', 100, 'sports', 'جيد', 'القاهرة', 'المعادي', 'عجلة جبلية 26 بوصة، فرامل ديسك، حالة كويسة جدًا. مناسبة للتريض اليومي على الكورنيش.', '01110000004', 'day', 1, 21, 500],
+];
+
+// The six that used to be rentals in categories the API refuses. They were never rentals in the
+// first place: a laptop, a camera, a washer, a console, a freezer and a bike are things you sell.
+// Same categories, same sellers, same descriptions, sale instead of rent.
+// [title, price, slug, cond, gov, city, desc, phone, views]
+const SALE_FROM_RENT = [
+  ['كاميرا كانون EOS 250D', 9500, 'electronics', 'كالجديد', 'القاهرة', 'مدينة نصر', 'كاميرا DSLR مع عدسة 18-55 وبطاريتين وشاحن وشنطة. استعمال خفيف، والاستلام بمعاينة.', '01110000002', 140],
+  ['لاب توب HP Core i7 جيل 11', 14500, 'electronics', 'كالجديد', 'الجيزة', 'الهرم', 'لاب توب i7 جيل 11، رام 16، SSD — مناسب للشغل والمونتاج والبرمجة. بيتسلم بشاحن وماوس.', '01110000001', 96],
+  ['غسالة توشيبا 8 كيلو فول أوتوماتيك', 6200, 'appliances', 'كالجديد', 'الجيزة', 'الهرم', 'غسالة فول أوتوماتيك شغالة تمام. اشتغلت سنة واحدة في بيت صغير.', '01110000001', 63],
+  ['بلايستيشن 5 مع يدين ولعبتين', 21000, 'sports', 'كالجديد', 'الدقهلية', 'المنصورة', 'PS5 نسخة ديجيتال مع ذراعين ولعبتين (فيفا + لعبة مغامرات). مفيش خدش ولا صيانة.', '01110000004', 210],
+  ['ديب فريزر كريازي 5 درج', 7800, 'appliances', 'جيد', 'الإسكندرية', 'سيدي جابر', 'ديب فريزر كريازي 5 درج، تجميد ممتاز. البيع لسفر.', '01110000001', 44],
+  ['دراجة هوائية جبلية 26 بوصة', 3500, 'sports', 'جيد', 'القاهرة', 'المعادي', 'عجلة جبلية 26 بوصة، فرامل ديسك، حالة كويسة جدًا. مناسبة للتريض اليومي على الكورنيش.', '01110000004', 71],
 ];
 
 export function seed({ force = false } = {}) {
@@ -107,7 +120,13 @@ export function seed({ force = false } = {}) {
       db.prepare(`DELETE FROM ${t}`).run();
     }
     db.prepare("DELETE FROM sqlite_sequence").run();
-    try { for (const f of fs.readdirSync(UPLOADS_DIR)) fs.unlinkSync(`${UPLOADS_DIR}/${f}`); } catch {}
+    // A forced reseed empties the box: every uploaded file goes, chat media included, so every row in
+    // media goes with them. Leaving the chat rows behind would point at files that no longer exist, and
+    // leaving the chat files behind would leave the disk holding pictures no row can account for.
+    db.prepare('DELETE FROM media').run();
+    for (const dir of [UPLOADS_DIR, CHAT_MEDIA_DIR]) {
+      try { for (const f of fs.readdirSync(dir)) fs.unlinkSync(`${dir}/${f}`); } catch {}
+    }
   }
 
   const insCat = db.prepare('INSERT INTO categories(slug,name_ar,icon,sort) VALUES (?,?,?,?)');
@@ -158,31 +177,40 @@ export function seed({ force = false } = {}) {
     'بيبي سايت + مشاية': { age: 'حديث ولادة' },
     'عجلة ترين 26 بوصة': { sport_kind: 'دراجات' },
     'جهاز مشي كهربائي مستعمل': { sport_kind: 'جيم ولياقة' },
-    'لاب توب HP Core i7 للإيجار': { type: 'لاب توب', brand: 'إتش بي', processor: 'Core i7', ram: '16 جيجا', warranty: 'منتهي' },
-    'غسالة توشيبا 8 كيلو للإيجار': { type: 'غسالة', brand: 'توشيبا', warranty: 'ساري', age_years: 1 },
-    'بلايستيشن 5 مع يدين ولعبتين للإيجار': { brand: 'سوني', warranty: 'ساري' },
-    'كاميرا كانون EOS 250D للإيجار': { brand: 'أخرى', warranty: 'منتهي' },
+    'لاب توب HP Core i7 جيل 11': { type: 'لاب توب', brand: 'إتش بي', processor: 'Core i7', ram: '16 جيجا', warranty: 'منتهي' },
+    'غسالة توشيبا 8 كيلو فول أوتوماتيك': { type: 'غسالة', brand: 'توشيبا', warranty: 'ساري', age_years: 1 },
+    'بلايستيشن 5 مع يدين ولعبتين': { brand: 'سوني', warranty: 'ساري' },
+    'كاميرا كانون EOS 250D': { brand: 'أخرى', warranty: 'منتهي' },
     'موتوسيكل هوندا CG 125 للإيجار': { brand: 'هوندا', year: 2019, kilometers: 22000, fuel: 'بنزين' },
     'عربية هيونداي فيرنا للإيجار (من المالك)': { brand: 'هيونداي', year: 2018, kilometers: 160000, transmission: 'مانيوال', fuel: 'بنزين' },
-    'ديب فريزر 5 درج للإيجار': { brand: 'كريازي', warranty: 'ساري' },
-    'دراجة هوائية جبلية للإيجار': { sport_kind: 'دراجات' },
+    'ديب فريزر كريازي 5 درج': { brand: 'كريازي', warranty: 'ساري' },
+    'دراجة هوائية جبلية 26 بوصة': { sport_kind: 'دراجات' },
   };
   const upAttrs = db.prepare('UPDATE listings SET attrs=? WHERE title=?');
   for (const [t, a] of Object.entries(SEED_ATTRS)) upAttrs.run(JSON.stringify(a), t);
 
   const insRent = db.prepare(`INSERT INTO listings(user_id,title,description,price,negotiable,category_id,condition,governorate,city,status,featured,views,listing_type,rent_period,rent_min,rent_max,rent_deposit,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now', ?))`);
+  for (const row of RENT_LISTINGS) {
+    if (!rentAllowed(row[2])) throw new Error(`[seed] rental ad in a category the API refuses: ${row[0]} (${row[2]})`);
+  }
   RENT_LISTINGS.forEach((L, i) => {
     const [title, rate, slug, cond, gov, city, desc, phone, period, rmin, rmax, dep] = L;
     const id = insRent.run(userIds[phone], title, desc, rate, 1, catId[slug], cond, gov, city, 'active', 0, 15 + Math.floor(Math.random() * 200), 'rent', period, rmin, rmax, dep, `-${25 + i * 3} days`).lastInsertRowid;
     insImg.run(id, writePlaceholder(UPLOADS_DIR, title, catIcon[slug], 40 + i), 0);
   });
 
+  SALE_FROM_RENT.forEach((L, i) => {
+    const [title, price, slug, cond, gov, city, desc, phone, views] = L;
+    const id = insListing.run(userIds[phone], title, desc, price, 1, catId[slug], cond, gov, city, 'active', 0, views, `-${20 + i * 5} days`).lastInsertRowid;
+    insImg.run(id, writePlaceholder(UPLOADS_DIR, title, catIcon[slug], 60 + i), 0);
+  });
+
   EXTRA_LISTINGS.forEach((L, i) => {
     const [title, price, slug, cond, gov, city, neg, desc, phone, feat, at] = L;
-    const id = insListing.run(userIds[phone], title, desc, price, neg ? 1 : 0, catId[slug], cond, gov, city, 'active', feat ? 1 : 0, 30 + Math.floor(Math.random() * 100), `-${3 + i} hours`).lastInsertRowid;
+    const id = insListing.run(userIds[phone], title, desc, price, neg ? 1 : 0, catId[/** @type {string} */ (slug)], cond, gov, city, 'active', feat ? 1 : 0, 30 + Math.floor(Math.random() * 100), `-${3 + i} hours`).lastInsertRowid;
     db.prepare('UPDATE listings SET attrs=? WHERE id=?').run(JSON.stringify(at), id);
-    insImg.run(id, writePlaceholder(UPLOADS_DIR, title, catIcon[slug], 60 + i), 0);
+    insImg.run(id, writePlaceholder(UPLOADS_DIR, title, catIcon[/** @type {string} */ (slug)], 60 + i), 0);
   });
 
   // M74: donation-at-symbolic-price demo listings (price is a token amount, fixed, not negotiable)
@@ -199,13 +227,13 @@ export function seed({ force = false } = {}) {
   });
 
   // Past/completed rentals (accepted, end_reminded=1) so rental yield analytics have realistic history.
-  // Story: rented, returned, reposted. Washer rental is currently running (rented now).
+  // Story: rented, returned. The motorbike is out right now. Both rows point at real rentals: the
+  // demo used to attach this history to cameras and washing machines that are now sale ads.
   const insPastRent = db.prepare("INSERT INTO rent_requests(listing_id,renter_id,start_date,periods,total,status,end_reminded,created_at) VALUES (?,?,?,?,?,'accepted',1,datetime('now','-30 days'))");
   const pastRentals = [
-    ['كاميرا كانون EOS 250D للإيجار', '01110000004', '-20 days', 5, 1500],   // mona rented ahmed's camera 5 days
-    ['لاب توب HP Core i7 للإيجار', '01110000003', '-28 days', 2, 2400],        // mohamed rented sara's laptop 2 weeks
-    ['غسالة توشيبا 8 كيلو للإيجار', '01110000002', '-5 days', 2, 1000],        // ahmed renting sara's washer NOW, 2 months
-    ['دراجة هوائية جبلية للإيجار', '01110000001', '-15 days', 7, 700],         // sara rented mona's bike 7 days
+    ['موتوسيكل هوندا CG 125 للإيجار', '01110000004', '-20 days', 5, 750],            // mona rode mohamed's bike 5 days
+    ['عربية هيونداي فيرنا للإيجار (من المالك)', '01110000003', '-28 days', 2, 14000],  // mohamed rented ahmed's car 2 weeks
+    ['موتوسيكل هوندا CG 125 للإيجار', '01110000002', '-5 days', 12, 1800],            // ahmed has it NOW, 12 days
   ];
   for (const [t, renter, since, periods, total] of pastRentals) {
     const l = db.prepare('SELECT id FROM listings WHERE title=?').get(t);
@@ -213,10 +241,10 @@ export function seed({ force = false } = {}) {
     if (l) insPastRent.run(l.id, userIds[renter], sd, periods, total);
   }
 
-  // One pending rental request for the demo (سارة تطلب كاميرا أحمد)
-  const cam = db.prepare("SELECT id FROM listings WHERE listing_type='rent' AND user_id=? ORDER BY id LIMIT 1").get(userIds['01110000002']);
-  if (cam) db.prepare('INSERT INTO rent_requests(listing_id,renter_id,start_date,periods,total) VALUES (?,?,?,?,?)')
-    .run(cam.id, userIds['01110000004'], '2026-12-01', 3, 900);
+  // One pending rental request for the demo (سارة تطلب عربية أحمد)
+  const rentable = db.prepare("SELECT id FROM listings WHERE listing_type='rent' AND user_id=? ORDER BY id LIMIT 1").get(userIds['01110000002']);
+  if (rentable) db.prepare('INSERT INTO rent_requests(listing_id,renter_id,start_date,periods,total) VALUES (?,?,?,?,?)')
+    .run(rentable.id, userIds['01110000004'], '2026-12-01', 3, 21000);
 
   // M58 sold history so time-to-sell analytics have realistic market data
   const insSold = db.prepare(`INSERT INTO listings(user_id,title,description,price,negotiable,category_id,condition,governorate,city,status,featured,views,created_at,sold_at)
@@ -249,6 +277,29 @@ export function seed({ force = false } = {}) {
   // Initial price history for seeded listings (نزل سعرها)
   db.prepare('INSERT INTO price_history(listing_id,price) SELECT id, price FROM listings').run();
 
+  // Migration 13 made places data. Seeded listings carry the governorate and city as text, so they are
+  // linked here the same way the migration links existing rows: by name, inside the same governorate.
+  // A listing whose city is not in the starter list keeps its text and a null city_id, which is a valid
+  // shape (the picker offers the cities the table has, and the text stays for display).
+  db.prepare('UPDATE listings SET governorate_id=(SELECT id FROM governorates g WHERE g.name_ar=listings.governorate) WHERE governorate_id IS NULL').run();
+  db.prepare('UPDATE listings SET city_id=(SELECT c.id FROM cities c WHERE c.name_ar=listings.city AND c.governorate_id=listings.governorate_id) WHERE city_id IS NULL AND governorate_id IS NOT NULL').run();
+  db.prepare('UPDATE users SET governorate_id=(SELECT id FROM governorates g WHERE g.name_ar=users.governorate) WHERE governorate_id IS NULL').run();
+
+  // Demo data follows the same rule as real data: a file the app wrote has an owner row (legacy=0).
+  // Leaving the demo files unrecorded would hand them to the cleanup job as garbage while
+  // listing_images still points at them, and every demo card would break. The backfill skips them by
+  // name for a different reason: legacy=1 promises "never delete", and these are regenerated.
+  db.prepare(`INSERT OR IGNORE INTO media(user_id,kind,key,legacy)
+    SELECT l.user_id, 'listing', '/uploads/' || li.filename, 0
+    FROM listing_images li JOIN listings l ON l.id = li.listing_id`).run();
+  // The byte count is a stat, so it is written here and not in SQL: a row left at 0 bytes is
+  // invisible to the storage cap (SUM(bytes)) and reads as a file that was never written.
+  const setSize = db.prepare('UPDATE media SET bytes=?, checksum=? WHERE key=?');
+  for (const row of db.prepare("SELECT key FROM media WHERE kind='listing'").all()) {
+    const name = String(row.key).replace('/uploads/', '');
+    setSize.run(fileBytes(UPLOADS_DIR, name), fileChecksum(UPLOADS_DIR, name), row.key);
+  }
+
   // Seed trending searches (الأكتر بحثًا)
   const insTerm = db.prepare("INSERT INTO search_terms(q,count,last_at) VALUES (?,?,datetime('now'))");
   [['آيفون', 42], ['موبايل سامسونج', 31], ['كنبة', 27], ['تلاجة', 24], ['لاب توب', 19], ['ترابيزة', 12], ['غسالة', 11], ['بلايستيشن', 8]]
@@ -257,6 +308,22 @@ export function seed({ force = false } = {}) {
   setSetting('store_name', 'سوق المستعمل');
   setSetting('announcement', 'نسخة عرض تجريبية — كل البيانات والصور للتوضيح فقط');
   setSetting('featured_price', '15');
+  assertRentCategories();
+  // Seeding is a bulk import, so it invalidates the planner's statistics: a database seeded in
+  // production would otherwise start with an empty sqlite_stat1 and a ~30ms feed page. Migration 17
+  // explains what that costs; this is the second place that has to re-run it.
+  db.exec('ANALYZE');
+  return true;
+}
+
+// A rule the demo data can ignore is not a rule. The seed writes listings with raw SQL, so the API's
+// check never runs on them: on 10 Dec 2026 the form hid «إيجار» for electronics and the browse page
+// showed six rental ads there anyway. This reads the database instead of the arrays, so a new insert
+// path is covered too, and seed() calls it before it reports success.
+export function assertRentCategories() {
+  const bad = db.prepare(`SELECT l.title, c.slug FROM listings l JOIN categories c ON c.id=l.category_id
+    WHERE l.listing_type='rent' AND c.slug NOT IN (${RENT_CATEGORIES.map(() => '?').join(',')})`).all(...RENT_CATEGORIES);
+  if (bad.length) throw new Error(`[seed] rental ads in categories the API refuses: ${bad.map((b) => `${b.title} (${b.slug})`).join(', ')}`);
   return true;
 }
 

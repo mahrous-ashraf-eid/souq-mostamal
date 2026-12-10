@@ -1,7 +1,12 @@
 // Souq red-team probe, round 3: token storage, suspension, bulk moderation, fuzzing, spoofing, races.
 // Start server on a throwaway DB: SOUQ_DB=/tmp/x.db PORT=3700 node server/seed.js --force; ... node server/index.js &
 //   BASE=http://localhost:3700 node tests/redteam-souq3.mjs
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!B) { console.error('tests/redteam-souq3.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 const holes = []; let total = 0;
 const rec = (n, ok, note = '') => { total++; console.log((ok ? 'BLOCKED ' : 'HOLE    ') + n + (note !== '' ? ' -> ' + note : '')); if (!ok) holes.push(n); };
 const call = async (p, tok, m = 'GET', b, h = {}) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}), ...h }, body: b !== undefined ? (typeof b === 'string' ? b : JSON.stringify(b)) : undefined }); const t = await r.text(); let j = null; try { j = JSON.parse(t); } catch {} return { s: r.status, j, t, h: r.headers }; };

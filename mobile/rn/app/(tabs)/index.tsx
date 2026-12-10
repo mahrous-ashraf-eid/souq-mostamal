@@ -15,6 +15,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { FeaturedCard, ListingCard } from '../../components/ListingCard';
 import { fetchListings, type Listing } from '../../src/api';
 import { useRowWidth } from '../../src/useRowWidth';
+import { ADS, countAr } from '../../src/arabic-count';
 import { colors, fonts, radius, space } from '../../src/theme';
 
 type Status = 'loading' | 'ready' | 'error';
@@ -144,7 +145,7 @@ export default function HomeScreen() {
           <View>
             <View style={styles.sectionHead}>
               <Text style={styles.sectionTitle}>نتايج البحث</Text>
-              <Text style={styles.sectionSub}>{total} إعلان</Text>
+              <Text style={styles.sectionSub}>{countAr(total, ADS)}</Text>
             </View>
             {latest.length ? grid : (
               <View style={styles.center}>
@@ -164,7 +165,7 @@ export default function HomeScreen() {
               <View style={styles.section}>
                 <View style={styles.sectionHead}>
                   <Text style={styles.sectionTitle}>إعلانات مميزة</Text>
-                  <Text style={styles.sectionSub}>{featured.length}</Text>
+                  <Text style={styles.sectionSub}>{countAr(featured.length, ADS)}</Text>
                 </View>
                 <ScrollView
                   horizontal
@@ -191,7 +192,7 @@ export default function HomeScreen() {
 
             <View style={styles.sectionHead}>
               <Text style={styles.sectionTitle}>أحدث الإعلانات</Text>
-              <Text style={styles.sectionSub}>{total}</Text>
+              <Text style={styles.sectionSub}>{countAr(total, ADS)}</Text>
             </View>
             {latest.length ? grid : (
               <View style={styles.center}>

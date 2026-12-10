@@ -3,17 +3,30 @@ import express from 'express';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import db, { hashToken, ROOT, UPLOADS_DIR, CHAT_MEDIA_DIR, getSetting, setSetting, notify, NOTIFY_GROUPS, scanScam, scanChat, hashPin, verifyPin } from './db.js';
+import db, { hashToken, ROOT, UPLOADS_DIR, CHAT_MEDIA_DIR, getSetting, setSetting, notify, NOTIFY_GROUPS, scanScam, scanChat, hashPin, hashPinAsync, verifyPin, verifyPinAsync, scryptCallCount } from './db.js';
 import { seed, GOVERNORATES, CATEGORIES, CONDITIONS } from './seed.js';
 import { demoData } from './demo-guard.js';
 import { meiliEnabled, searchIds } from './search/meili.js';
 import { buildLexicon, expand, asciiDigits, closest } from './search/lexicon.js';
-import { saveDataUrlImage, saveImageBuffer, sanitizeDataUrl, sanitizeImageList, uploadRateOk } from './svg.js';
+import { searchClause, ftsPhrase, ftsGroup, FTS_MIN } from './search.js';
+// One constant, for exact arithmetic on money: a rental total has to be its rate times its periods, and
+// rounding in pounds instead of piastres is what made the stored total disagree with its own columns.
+import { MINOR_PER_EGP, isWholePaisa } from './money.js';
+import { saveDataUrlImage, saveImageBuffer, encodeImageBuffer, writeEncodedImage, sanitizeDataUrl, sanitizeImageList, uploadRateOk, isHeifContainer, isBusyError, UPLOAD_MAX_BYTES, MAX_UPLOAD_TOTAL_BYTES } from './svg.js';
+import { recordMedia, mediaRow, ownsMedia, canReadMedia, checkUploadedImagePath, fileBytes, fileChecksum, dataUrlBytes, overQuota, quotaBody } from './media.js';
+import { RENT_CATEGORIES } from './rent-policy.js';
+import { num, egp } from './format.js';
 import busboy from 'busboy';
 import { smsConfigured, sendResetCode } from './sms.js';
 import { messenger } from './messaging.js';
 import { createDbSpendStore } from './spend-store.js';
 import { generateSecret, verify as verifyTotp, otpauthUrl } from './totp.js';
+// Payments: the provider client and the settlement rules. Nothing here creates an intention yet - the
+// owner has not decided what is paid for or at what price - but the webhook is mounted, because the two
+// guards it carries (the amount comparison and the transaction-id idempotency) are the part that has to
+// be right BEFORE the first real pound moves, not after.
+import { paymobConfig } from './payments/paymob.js';
+import { settleTransaction } from './payments/settle.js';
 
 // the spend counters are rows in the database, so a restart does not reset the ceiling
 messenger.wallet.useStore(createDbSpendStore(db));
@@ -76,6 +89,8 @@ prodGuard([
 
 const PAGE_SIZE = 24;
 const RENT_PERIODS = ['day', 'week', 'month'];
+// The list is served in /api/meta so the form can hide the option, enforced here because a hidden
+// button is not a rule, and imported by the seed so the demo data cannot contradict it.
 // M74: symbolic-price donation listings (dignity: the receiver pays a token amount, it is not charity)
 // Every threshold is an env knob so the policy can move without a code change (and so tests can drive it).
 const envNumber = (name, fallback) => {
@@ -99,17 +114,28 @@ function donateMinAgeDays() {
 const DONATE_ACTIVE_CAP = envNumber('SOUQ_DONATE_ACTIVE_CAP', 3);         // live symbolic listings per user
 const app = express();
 app.disable('x-powered-by');
+
 app.use(compression({
   // the live channel is a stream: compressing it buffers events until the socket closes
   filter: (req, res) => (String(res.getHeader('Content-Type') || '').startsWith('text/event-stream') ? false : compression.filter(req, res)),
 }));
 // SOUQ_TRUST_PROXY=1 behind one reverse proxy, so req.ip is the real client. A number is a hop count; Express treats the STRING "1" as an
 // address list, which silently never trusted the proxy header. Numbers become real numbers, 'true' is refused (it trusts spoofed headers).
-{ const tp = process.env.SOUQ_TRUST_PROXY; app.set('trust proxy', tp && /^\d+$/.test(tp) ? Number(tp) : tp && tp !== 'true' ? tp : false); }
+// The default is no trust at all, which is the only safe default: with a proxy header trusted and no proxy in front, any client picks
+// its own req.ip and the per-IP counters below stop counting. Unset, "0" and "false" all mean "trust nothing"; anything that is not a
+// hop count or one of Express's named ranges stops the server at startup instead of being guessed at.
+const TRUST_PROXY = (() => {
+  const raw = String(process.env.SOUQ_TRUST_PROXY ?? '').trim();
+  if (raw === '' || raw === '0' || raw === 'false') return false;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  if (['loopback', 'linklocal', 'uniquelocal'].includes(raw)) return raw;
+  throw new Error(`SOUQ_TRUST_PROXY=${raw} is not a hop count, loopback, linklocal, uniquelocal, 0 or false`);
+})();
+app.set('trust proxy', TRUST_PROXY);
 app.disable('x-powered-by');
 // Body size: small by default (an anonymous 20 MB JSON body is a cheap way to eat memory); only listing create/edit carry photos.
 const keepRaw = (req, _res, buf) => { if (req.path === '/api/whatsapp/webhook') req.rawBody = Buffer.from(buf); };
-const jsonSmall = express.json({ limit: '200kb', verify: keepRaw }), jsonBig = express.json({ limit: '20mb', verify: keepRaw });
+const jsonSmall = express.json({ limit: '200kb', verify: keepRaw }), jsonBig = express.json({ limit: '15mb', verify: keepRaw }); // 15mb of base64 is ~11.2MB of bytes, above the 10MB image cap
 app.use((req, res, next) => ((req.method === 'POST' && req.path === '/api/listings') || (req.method === 'PUT' && /^\/api\/listings\/\d+$/.test(req.path)) ? jsonBig : jsonSmall)(req, res, next));
 // Strip bidi-override and zero-width characters from every string a client sends (name/title spoofing).
 const SPOOF_RE = /[\u200b\u200c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff\u0000]/g;
@@ -176,7 +202,7 @@ const _cairoDT = new Intl.DateTimeFormat('en-US', { timeZone: 'Africa/Cairo', ye
 const _wd = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const cairoParts = (ts) => {
   const t = String(ts || ''); const d = new Date(/[zZ]$|[+-]\d\d:?\d\d$/.test(t) ? t : t.replace(' ', 'T') + 'Z');
-  if (isNaN(d)) return null;
+  if (isNaN(d.getTime())) return null;
   const o = {}; for (const p of _cairoDT.formatToParts(d)) o[p.type] = p.value;
   return { day: o.year + '-' + o.month + '-' + o.day, w: _wd[o.weekday], h: parseInt(o.hour, 10) };
 };
@@ -190,6 +216,17 @@ function auth(req, res, next) {
   if (row.suspended && req.method !== 'GET') return res.status(403).json({ error: 'account_suspended', reason: row.suspend_reason || '' });
   touchLastSeen(row);
   req.user = row;
+  next();
+}
+// Same token, no refusal: a public read that also serves the signed-in person. It exists so «which ads did I already
+// offer on this request» can travel with the board instead of a second endpoint, and it never blocks a visitor.
+function maybeAuth(req, _res, next) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (token) {
+    const row = db.prepare("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.created_at > datetime('now','-30 days')").get(hashToken(token));
+    if (row) req.user = row;
+  }
   next();
 }
 function audit(adminId, action, type, id, detail = '') {
@@ -259,6 +296,8 @@ function listingCard(l, userId = null) {
     listing_type: l.listing_type || 'sale', rent_period: l.rent_period || null,
     condition: l.condition, governorate: l.governorate, city: l.city,
     status: l.status, featured: !!l.featured, views: l.views, risky: !!l.risky,
+    // the sale cycle the page is looking at, so a write can say which cycle it means
+    sale_cycle: l.sale_cycle === undefined ? null : l.sale_cycle,
     category_id: l.category_id, created_at: l.created_at,
     image: (db.prepare('SELECT filename FROM listing_images WHERE listing_id=? ORDER BY position LIMIT 1').get(l.id) || {}).filename
       ? `/uploads/${db.prepare('SELECT filename FROM listing_images WHERE listing_id=? ORDER BY position LIMIT 1').get(l.id).filename}` : null,
@@ -294,20 +333,20 @@ setTimeout(() => { try { housekeeping(); } catch { } }, Number(process.env.SOUQ_
 
 // One place that decides whether a 4-digit code is right, so the OTP login path and the PIN sign-up
 // path can never drift apart. Returns { ok } or { ok:false, status, error }.
-function verifyOtpCode(phone, code) {
+async function verifyOtpCode(phone, code) {
   const row = db.prepare('SELECT code_hash, expires_at, attempts FROM login_otps WHERE phone=?').get(phone);
-  if (!row) { verifyPin(String(code), DUMMY_PIN_HASH); return { ok: false, status: 400, error: 'wrong code' }; }
+  if (!row) { await verifyPinSlot(String(code), DUMMY_PIN_HASH); return { ok: false, status: 400, error: 'wrong code' }; }
   if (row.expires_at < Date.now()) {
     db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
-    verifyPin(String(code), DUMMY_PIN_HASH);
+    await verifyPinSlot(String(code), DUMMY_PIN_HASH);
     return { ok: false, status: 410, error: 'code expired, ask for a new one' };
   }
   if (row.attempts >= OTP_MAX_ATTEMPTS) {
     db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
-    verifyPin(String(code), DUMMY_PIN_HASH);
+    await verifyPinSlot(String(code), DUMMY_PIN_HASH);
     return { ok: false, status: 429, error: 'too many attempts, ask for a new code' };
   }
-  if (!/^\d{4}$/.test(String(code)) || !verifyPin(String(code), row.code_hash)) {
+  if (!/^\d{4}$/.test(String(code)) || !await verifyPinSlot(String(code), row.code_hash)) {
     db.prepare('UPDATE login_otps SET attempts=attempts+1 WHERE phone=?').run(phone);
     if (row.attempts + 1 >= OTP_MAX_ATTEMPTS) db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
     return { ok: false, status: 400, error: 'wrong code' };
@@ -317,7 +356,7 @@ function verifyOtpCode(phone, code) {
   return { ok: true };
 }
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   // sign-up spam: at most SOUQ_SIGNUP_LIMIT (default 8) new accounts per address per hour
   const hits = (signupHits.get(req.ip) || 0) + 1; signupHits.set(req.ip, hits);
   if (!RL_OFF && hits > (Number(process.env.SOUQ_SIGNUP_LIMIT) || 8)) return res.status(429).json({ error: 'too many sign-ups from this connection, try later' });
@@ -337,13 +376,13 @@ app.post('/api/auth/register', (req, res) => {
   if (!/^\d{4}$/.test(code)) {
     return res.status(400).json({ error: 'a code is required to prove the phone is yours', next: 'POST /api/auth/otp/start', fields: ['phone', 'code'] });
   }
-  const proof = verifyOtpCode(phone, code);
+  const proof = await verifyOtpCode(phone, code);
   if (!proof.ok) return res.status(proof.status).json({ error: proof.error });
   try {
-    const id = db.prepare('INSERT INTO users(name,phone,pin,governorate) VALUES (?,?,?,?)').run(cleanName.slice(0, 60), phone, hashPin(pin), governorate || '').lastInsertRowid;
+    const id = db.prepare('INSERT INTO users(name,phone,pin,governorate) VALUES (?,?,?,?)').run(cleanName.slice(0, 60), phone, await hashPinSlot(pin), governorate || '').lastInsertRowid;
     const issued = issueSession(id, req.body?.device_id);
     const recovery_code = newRecoveryCode();
-    db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(hashPin(normRC(recovery_code)), id);
+    db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(await hashPinSlot(normRC(recovery_code)), id);
     res.status(201).json({ ...issued, user: sellerSummary(id), recovery_code });
   } catch (e) {
     if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'phone already registered' });
@@ -353,41 +392,130 @@ app.post('/api/auth/register', (req, res) => {
 
 // login brute-force protection: 5 failed attempts per phone+IP per minute
 const loginFails = new Map();
+// A second counter, keyed by the address alone, so one address cannot walk through every phone number
+// in the country one attempt at a time (the phone|IP counter above never fires when the phone changes).
+// It counts FAILED attempts only: a cafe with twenty people signing in correctly in the same minute
+// must not lock itself out, and a successful sign-in is not evidence of an attack. The real protection
+// against burning the CPU is the hash slot above, not this counter.
+const ipFails = new Map();
+const IP_FAIL_LIMIT = Number(process.env.SOUQ_LOGIN_IP_LIMIT) || 30;
+setInterval(() => { const t = Date.now(); for (const [k, v] of ipFails) if (v.reset < t) ipFails.delete(k); }, 60000).unref();
 setInterval(() => { const t = Date.now(); for (const [k, v] of loginFails) if (v.reset < t) loginFails.delete(k); }, 60000).unref();
 
 // per-phone lockout (any IP): 10 wrong PINs in 15 minutes locks that phone for 15 minutes
 // Stored in the database so a restart does not wipe the lockout (a plain Map reset on every restart).
 // login_locks table lives in db.js with the rest of the schema.
+// The lock store is keyed by the phone alone, never phone+IP: a composite key would let every IP lock
+// a phone on its own, so an attacker escapes the lock just by changing IP and the lock means nothing.
+// The store a stranger can fill is the in-memory map of numbers with no account, so that one keeps the
+// hard ceiling: past SOUQ_LOGIN_LOCK_MAX entries (default 50,000, a few MB) the oldest go first. The
+// database table holds real accounts only and has no ceiling and no eviction at all - see below.
+// Two stores, and the split is the point.
+//
+// The first version wrote a row for every well-formed number and evicted the oldest when the table
+// filled. The security review broke it in one step: with the ceiling at 50, ten wrong PINs locked a
+// real account, sixty requests with made-up numbers pushed that row out as "oldest", and the correct
+// PIN worked again. The attacker paid ten requests to lock an account and fifty more to unlock it.
+//
+// So a real account's lock lives in the database and is never evicted by anyone. Numbers with no
+// account live in a bounded in-memory map: they still lock, identically and for the same window, so
+// the answer a stranger sees does not depend on whether the number exists - but they cannot displace
+// a real lock, and they cannot grow the database at all.
+const LOCK_MAX = Number(process.env.SOUQ_LOGIN_LOCK_MAX) || 50000;
+const unknownLocks = new Map();   // phone -> { count, reset } for numbers with no account, capped at LOCK_MAX
 const phoneFails = {
-  get(phone) { const r = db.prepare('SELECT count, reset_at AS reset FROM login_locks WHERE phone=?').get(phone); return r && r.reset > Date.now() ? r : undefined; },
-  set(phone, v) { db.prepare('INSERT INTO login_locks(phone,count,reset_at) VALUES (?,?,?) ON CONFLICT(phone) DO UPDATE SET count=excluded.count, reset_at=excluded.reset_at').run(phone, v.count, v.reset); },
-  delete(phone) { db.prepare('DELETE FROM login_locks WHERE phone=?').run(phone); },
+  get(phone) {
+    const r = db.prepare('SELECT count, reset_at AS reset FROM login_locks WHERE phone=?').get(phone);
+    if (r) return r.reset > Date.now() ? r : undefined;
+    const m = unknownLocks.get(phone);
+    return m && m.reset > Date.now() ? m : undefined;
+  },
+  set(phone, v, registered) {
+    if (registered) {
+      db.prepare('INSERT INTO login_locks(phone,count,reset_at) VALUES (?,?,?) ON CONFLICT(phone) DO UPDATE SET count=excluded.count, reset_at=excluded.reset_at').run(phone, v.count, v.reset);
+      // No eviction here on purpose, and no ceiling either: this table now only ever holds rows for
+      // numbers that have an account, so its size is bounded by the number of accounts, not by traffic.
+      // The ceiling moved to the in-memory map below, which is the only store a stranger can fill.
+      return;
+    }
+    unknownLocks.set(phone, v);
+    if (unknownLocks.size > LOCK_MAX) {
+      // oldest reset first, the same rule the database used to apply, but only to numbers with no account
+      const oldest = [...unknownLocks.entries()].sort((a, b) => a[1].reset - b[1].reset).slice(0, unknownLocks.size - LOCK_MAX);
+      for (const [k] of oldest) unknownLocks.delete(k);
+    }
+  },
+  delete(phone) { db.prepare('DELETE FROM login_locks WHERE phone=?').run(phone); unknownLocks.delete(phone); },
 };
 setInterval(() => { try { db.prepare('DELETE FROM login_locks WHERE reset_at < ?').run(Date.now()); } catch { } }, 60000).unref();
 
 const DUMMY_PIN_HASH = hashPin('000000');
-app.post('/api/auth/login', (req, res) => {
+
+// Hashing is the expensive thing on this path, so it gets a ceiling of its own: at most
+// SOUQ_HASH_CONCURRENCY hashes run at once (default 2) and the rest wait in a queue. Past
+// SOUQ_HASH_QUEUE_MAX waiting (default 32) the answer is an immediate 429 busy with no hash at all,
+// identical for a registered and an unknown number, so the shed load cannot become an oracle either.
+const HASH_CONCURRENCY = Number(process.env.SOUQ_HASH_CONCURRENCY) || 2;
+const HASH_QUEUE_MAX = Number(process.env.SOUQ_HASH_QUEUE_MAX) || 32;
+let hashRunning = 0; const hashQueue = [];
+function withHashSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      hashRunning += 1;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { hashRunning -= 1; const next = hashQueue.shift(); if (next) next(); });
+    };
+    if (hashRunning < HASH_CONCURRENCY) run(); else hashQueue.push(run);
+  });
+}
+const hashBusy = () => hashRunning >= HASH_CONCURRENCY && hashQueue.length >= HASH_QUEUE_MAX;
+// Every hash that can be reached from an HTTP route goes through the slot. The synchronous forms stay
+// for startup work (seeding, the legacy plaintext migration) where nothing else is being served yet.
+// The security review measured the gap this closes: twelve concurrent /api/auth/otp/confirm requests
+// held /api/health at 41-117ms because that route still called the blocking hash.
+const verifyPinSlot = (pin, stored) => withHashSlot(() => verifyPinAsync(pin, stored));
+const hashPinSlot = (pin) => withHashSlot(() => hashPinAsync(pin));
+app.post('/api/auth/login', async (req, res) => {
   const { phone, pin } = req.body || {};
   if (typeof phone !== 'string' || typeof pin !== 'string') return res.status(400).json({ error: 'phone and pin must be text' });
+  // The only two checks allowed to answer before a hash: the types above and the shape here. Anything
+  // else that returns early would be a faster reply, and a faster reply is the enumeration oracle.
+  if (!/^01\d{9}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
+  if (!RL_OFF && hashBusy()) return res.status(429).json({ error: 'busy, try again in a moment' });
+  const ipRec = ipFails.get(req.ip);
+  if (!RL_OFF && ipRec && ipRec.count >= IP_FAIL_LIMIT && ipRec.reset > Date.now()) {
+    return res.status(429).json({ error: 'too many failed sign-ins from this connection, try again in a minute' });
+  }
   const pf = phoneFails.get(phone);
-  if (!RL_OFF && pf && pf.count >= 10 && pf.reset > Date.now()) return res.status(429).json({ error: 'account temporarily locked, try again later' });
+  if (!RL_OFF && pf && pf.count >= 10 && pf.reset > Date.now()) {
+    // A locked number still burns one scrypt, so "locked" and "wrong pin" cost the same and the 429
+    // does not become the answer that tells an attacker the number exists.
+    await withHashSlot(() => verifyPinAsync(pin, DUMMY_PIN_HASH));
+    return res.status(429).json({ error: 'account temporarily locked, try again later' });
+  }
   const key = `${phone}|${req.ip}`;
   const rec = loginFails.get(key);
   if (!RL_OFF && rec && rec.count >= 5 && rec.reset > Date.now()) {
+    await withHashSlot(() => verifyPinAsync(pin, DUMMY_PIN_HASH));   // same reason: this 429 must not be the fast path either
     return res.status(429).json({ error: 'too many attempts, try again in a minute' });
   }
   const u = db.prepare('SELECT * FROM users WHERE phone=?').get(phone || '');
   // unknown phone: still burn one scrypt so the response time does not reveal which phones are registered
-  if (!u) verifyPin(pin, DUMMY_PIN_HASH);
-  if (!u || !verifyPin(pin, u.pin)) {
+  if (!u) await withHashSlot(() => verifyPinAsync(pin, DUMMY_PIN_HASH));
+  if (!u || !(await withHashSlot(() => verifyPinAsync(pin, u.pin)))) {
     const r = loginFails.get(key) || { count: 0, reset: Date.now() + 60000 };
     r.count += 1;
     loginFails.set(key, r);
-    if (u) { const q = phoneFails.get(phone) || { count: 0, reset: Date.now() + 15 * 60000 }; q.count += 1; if (q.count >= 10) q.reset = Date.now() + 15 * 60000; phoneFails.set(phone, q); }
+    // The lock row is written for EVERY well-formed number, registered or not. Writing it only for
+    // users is what turned a 429-vs-401 difference plus a missing row into a list of real accounts.
+    const q = phoneFails.get(phone) || { count: 0, reset: Date.now() + 15 * 60000 };
+    q.count += 1; if (q.count >= 10) q.reset = Date.now() + 15 * 60000;
+    phoneFails.set(phone, q, !!u);
+    const ir = ipFails.get(req.ip) || { count: 0, reset: Date.now() + 60000 };
+    ir.count += 1; ipFails.set(req.ip, ir);
     return res.status(401).json({ error: 'wrong phone or pin' });
   }
   loginFails.delete(key); phoneFails.delete(phone);
-  if (!u.pin.startsWith('s1:')) db.prepare('UPDATE users SET pin=? WHERE id=?').run(hashPin(pin), u.id);
+  if (!u.pin.startsWith('s1:')) db.prepare('UPDATE users SET pin=? WHERE id=?').run(await withHashSlot(() => hashPinAsync(pin)), u.id);
   // an admin who enrolled a second factor gets a challenge, not a session
   if (u.is_admin && u.totp_enabled_at) return res.json(issueAdminChallenge(u.id, req.body?.device_id));
   const issued = issueSession(u.id, req.body?.device_id);
@@ -498,7 +626,7 @@ app.post('/api/auth/otp/start', async (req, res) => {
   // that is what stops the endpoint from telling a caller which numbers already have accounts.
   db.prepare(`INSERT INTO login_otps(phone,code_hash,expires_at,attempts,created_at) VALUES (?,?,?,0,?)
     ON CONFLICT(phone) DO UPDATE SET code_hash=excluded.code_hash, expires_at=excluded.expires_at, attempts=0, created_at=excluded.created_at`)
-    .run(phone, hashPin(code), now + OTP_TTL_MS, now);
+    .run(phone, await hashPinSlot(code), now + OTP_TTL_MS, now);
   // WhatsApp first, SMS as the automatic fallback (server/messaging.js). The response says
   // which channel actually carried the code, so nothing claims a send that never happened.
   // if WhatsApp accepts the code but never confirms delivery, the code goes out again by SMS
@@ -526,7 +654,7 @@ app.post('/api/auth/otp/start', async (req, res) => {
   });
 });
 
-app.post('/api/auth/otp/confirm', (req, res) => {
+app.post('/api/auth/otp/confirm', async (req, res) => {
   const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
   const code = typeof req.body?.code === 'string' ? req.body.code.trim() : String(req.body?.code ?? '');
   if (!/^01\d{9}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
@@ -540,34 +668,26 @@ app.post('/api/auth/otp/confirm', (req, res) => {
     r.count += 1; otpFails.set(key, r);
     return res.status(400).json({ error: 'wrong code' });
   };
-  const row = db.prepare('SELECT code_hash, expires_at, attempts FROM login_otps WHERE phone=?').get(phone);
-  // no pending code for this phone: still burn one scrypt so the timing says nothing
-  if (!row) { verifyPin(code, DUMMY_PIN_HASH); return bad(); }
-  if (row.expires_at < Date.now()) {
-    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
-    verifyPin(code, DUMMY_PIN_HASH);
-    return res.status(410).json({ error: 'code expired, ask for a new one' });
-  }
-  if (row.attempts >= OTP_MAX_ATTEMPTS) {
-    db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
-    verifyPin(code, DUMMY_PIN_HASH);
-    return res.status(429).json({ error: 'too many attempts, ask for a new code' });
-  }
-  if (!/^\d{4}$/.test(code) || !verifyPin(code, row.code_hash)) {
-    db.prepare('UPDATE login_otps SET attempts=attempts+1 WHERE phone=?').run(phone);
-    // the last allowed miss kills the code outright, so a row never lingers in a guessable state
-    if (row.attempts + 1 >= OTP_MAX_ATTEMPTS) db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
+  // One place decides whether a code is right: this used to be a second copy of verifyOtpCode, and the
+  // comment on that function already claimed there was only one. The two had to be kept in step by
+  // hand, so a fix in one would silently not reach the other.
+  const verdict = await verifyOtpCode(phone, code);
+  if (!verdict.ok) {
+    if (verdict.status === 410) return res.status(410).json({ error: verdict.error });
+    if (verdict.status === 429) return res.status(429).json({ error: verdict.error });
     return bad();
   }
-  // single use: the row goes before anything else can fail
-  db.prepare('DELETE FROM login_otps WHERE phone=?').run(phone);
   otpFails.delete(key);
+  // The code proved the phone is the owner's, so a PIN lock a stranger set by guessing must not
+  // survive it: otherwise anyone can lock the real owner out of their own account for fifteen minutes
+  // by sending ten wrong PINs, and the owner's only way back in is the channel that just failed.
+  phoneFails.delete(phone);
   let u = db.prepare('SELECT * FROM users WHERE phone=?').get(phone);
   if (!u) {
     // a phone that proves itself gets an account with no usable PIN and no name yet:
     // the random PIN keeps PIN login closed until the owner sets one, the app asks for the name.
     const info = db.prepare('INSERT INTO users(name,phone,pin) VALUES (?,?,?)')
-      .run('', phone, hashPin(crypto.randomBytes(16).toString('hex')));
+      .run('', phone, await hashPinSlot(crypto.randomBytes(16).toString('hex')));
     u = db.prepare('SELECT * FROM users WHERE id=?').get(info.lastInsertRowid);
   }
   // the code just proved the phone belongs to whoever is signing in
@@ -617,8 +737,8 @@ function pinProblem(pin) {
   if (/^(\d)\1{5}$/.test(pin) || pin === '123456' || pin === '654321') return 'pin too easy to guess';
   return null;
 }
-function finishPinReset(userId, pin) {
-  db.prepare('UPDATE users SET pin=?, reset_hash=NULL, reset_expires=NULL, reset_attempts=0 WHERE id=?').run(hashPin(pin), userId);
+async function finishPinReset(userId, pin) {
+  db.prepare('UPDATE users SET pin=?, reset_hash=NULL, reset_expires=NULL, reset_attempts=0 WHERE id=?').run(await hashPinSlot(pin), userId);
   db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
   notify(userId, 'security', 'تم تغيير الرقم السري', 'لو مش إنت اللي غيّرته، استخدم كود الاسترجاع فورًا أو كلّم الدعم.');
 }
@@ -635,13 +755,13 @@ app.post('/api/auth/recover/start', async (req, res) => {
   const u = db.prepare('SELECT id,is_admin FROM users WHERE phone=?').get(phone);
   let sent = false;
   if (u && !u.is_admin) {
-    db.prepare('UPDATE users SET reset_hash=?, reset_expires=?, reset_attempts=0 WHERE id=?').run(hashPin(code), Date.now() + 10 * 60000, u.id);
+    db.prepare('UPDATE users SET reset_hash=?, reset_expires=?, reset_attempts=0 WHERE id=?').run(await hashPinSlot(code), Date.now() + 10 * 60000, u.id);
     await sendResetCode(phone, code); sent = true;
   }
   // identical shape for every phone, so the answer never reveals whether an account exists
   res.json({ ok: true, expires_in_minutes: 10, ...(demoCodes() ? { demo: true, demo_code: code } : {}) });
 });
-app.post('/api/auth/recover/confirm', (req, res) => {
+app.post('/api/auth/recover/confirm', async (req, res) => {
   const { phone, code, recovery_code, new_pin } = req.body || {};
   if (typeof phone !== 'string' || !/^\d{11}$/.test(phone)) return res.status(400).json({ error: 'phone must be 11 digits' });
   const bad = pinProblem(new_pin); if (bad) return res.status(400).json({ error: bad });
@@ -651,25 +771,25 @@ app.post('/api/auth/recover/confirm', (req, res) => {
   if (recovery_code !== undefined) {
     const rc = normRC(recovery_code);
     // always do one scrypt so timing is the same for unknown phones
-    const ok = rc.length === 12 && verifyPin(rc, u?.recovery_hash || hashPin('x'));
+    const ok = rc.length === 12 && await verifyPinSlot(rc, u?.recovery_hash || await hashPinSlot('x'));
     if (!u || !u.recovery_hash || !ok) return fail();
-    finishPinReset(u.id, new_pin);
+    await finishPinReset(u.id, new_pin);
     const next = newRecoveryCode(); // the used code is dead; a fresh one is shown once
-    db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(hashPin(normRC(next)), u.id);
+    db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(await hashPinSlot(normRC(next)), u.id);
     return res.json({ ok: true, new_recovery_code: next });
   }
   if (typeof code !== 'string' || !/^\d{6}$/.test(code)) return fail();
-  if (!u || u.is_admin || !u.reset_hash || !u.reset_expires || u.reset_expires < Date.now()) { verifyPin(code, hashPin('x')); return fail(); }
+  if (!u || u.is_admin || !u.reset_hash || !u.reset_expires || u.reset_expires < Date.now()) { await verifyPinSlot(code, await hashPinSlot('x')); return fail(); }
   if (!RL_OFF && (u.reset_attempts || 0) >= 5) return res.status(429).json({ error: 'too many attempts, ask for a new code' });
-  if (!verifyPin(code, u.reset_hash)) { db.prepare('UPDATE users SET reset_attempts=reset_attempts+1 WHERE id=?').run(u.id); return fail(); }
-  finishPinReset(u.id, new_pin);
+  if (!await verifyPinSlot(code, u.reset_hash)) { db.prepare('UPDATE users SET reset_attempts=reset_attempts+1 WHERE id=?').run(u.id); return fail(); }
+  await finishPinReset(u.id, new_pin);
   res.json({ ok: true });
 });
-app.post('/api/me/recovery-code', auth, (req, res) => {
+app.post('/api/me/recovery-code', auth, async (req, res) => {
   const pin = req.body?.pin;
-  if (typeof pin !== 'string' || !verifyPin(pin, req.user.pin)) return res.status(403).json({ error: 'wrong pin' });
+  if (typeof pin !== 'string' || !await verifyPinSlot(pin, req.user.pin)) return res.status(403).json({ error: 'wrong pin' });
   const rc = newRecoveryCode();
-  db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(hashPin(normRC(rc)), req.user.id);
+  db.prepare('UPDATE users SET recovery_hash=? WHERE id=?').run(await hashPinSlot(normRC(rc)), req.user.id);
   res.json({ recovery_code: rc, note: 'shown once, keep it somewhere safe' });
 });
 // Own-data export (JSON). Never includes PIN, recovery or reset hashes, or other people's private data.
@@ -691,12 +811,12 @@ app.get('/api/me/export', auth, (req, res) => {
 
 // Account deletion = anonymise. Needs the PIN. Listings are hidden, sessions/favourites/searches/notifications removed,
 // name and phone replaced. Messages and ratings stay (other people's history) under the anonymous name. Admins cannot self-delete.
-app.post('/api/me/delete', auth, (req, res) => {
+app.post('/api/me/delete', auth, async (req, res) => {
   const { pin } = req.body || {};
   if (req.user.is_admin) return res.status(400).json({ error: 'admin account cannot be deleted here' });
   const q = phoneFails.get(req.user.phone) || { count: 0, reset: Date.now() + 15 * 60000 };
   if (!RL_OFF && q.count >= 5 && Date.now() < q.reset) return res.status(429).json({ error: 'too many attempts' });
-  if (typeof pin !== 'string' || !verifyPin(pin, req.user.pin)) { q.count += 1; phoneFails.set(req.user.phone, q); return res.status(403).json({ error: 'wrong pin' }); }
+  if (typeof pin !== 'string' || !await verifyPinSlot(pin, req.user.pin)) { q.count += 1; phoneFails.set(req.user.phone, q); return res.status(403).json({ error: 'wrong pin' }); }
   const id = req.user.id;
   db.transaction(() => {
     db.prepare("UPDATE listings SET status='hidden' WHERE user_id=? AND status IN ('active','pending')").run(id);
@@ -706,15 +826,15 @@ app.post('/api/me/delete', auth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/me/pin', auth, (req, res) => {
+app.post('/api/me/pin', auth, async (req, res) => {
   const { old_pin, new_pin } = req.body || {};
-  if (typeof old_pin !== 'string' || !verifyPin(old_pin, req.user.pin)) {
+  if (typeof old_pin !== 'string' || !await verifyPinSlot(old_pin, req.user.pin)) {
     const q = phoneFails.get(req.user.phone) || { count: 0, reset: Date.now() + 15 * 60000 }; q.count += 1; phoneFails.set(req.user.phone, q);
     return res.status(403).json({ error: 'wrong pin' });
   }
   const bad = pinProblem(new_pin); if (bad) return res.status(400).json({ error: bad });
   const keep = (req.headers.authorization || '').slice(7);
-  db.prepare('UPDATE users SET pin=? WHERE id=?').run(hashPin(new_pin), req.user.id);
+  db.prepare('UPDATE users SET pin=? WHERE id=?').run(await hashPinSlot(new_pin), req.user.id);
   db.prepare('DELETE FROM sessions WHERE user_id=? AND token<>?').run(req.user.id, hashToken(keep));
   // a PIN change is a security notice: it ignores the notification switches on purpose
   notify(req.user.id, 'security', 'تم تغيير الرقم السري', 'لو مش إنت اللي غيّرته، استخدم كود الاسترجاع فورًا أو كلّم الدعم.');
@@ -741,9 +861,16 @@ app.put('/api/me', auth, (req, res) => {
     if (typeof avatar !== 'string') return res.status(400).json({ error: 'avatar must be text' });
     if (avatar !== '') {
       if (!/^\/uploads\/[A-Za-z0-9._-]+$/.test(avatar)) return res.status(400).json({ error: 'avatar must be an uploaded file' });
-      if (!fs.existsSync(path.join(UPLOADS_DIR, avatar.replace('/uploads/', '')))) return res.status(400).json({ error: 'avatar file not found' });
+      const avatarName = avatar.replace('/uploads/', '');
+      if (!fs.existsSync(path.join(UPLOADS_DIR, avatarName))) return res.status(400).json({ error: 'avatar file not found' });
+      // existence is not ownership: a file another account uploaded is not this account's to use
+      if (!ownsMedia(req.user.id, avatar)) return res.status(403).json({ error: 'not your file' });
     }
     db.prepare('UPDATE users SET avatar=? WHERE id=?').run(avatar, req.user.id);
+    if (avatar) {
+      const avatarFile = avatar.replace('/uploads/', '');
+      recordMedia({ userId: req.user.id, kind: 'avatar', key: avatar, bytes: fileBytes(UPLOADS_DIR, avatarFile), checksum: fileChecksum(UPLOADS_DIR, avatarFile) });
+    }
   }
   if (hide_activity !== undefined) db.prepare('UPDATE users SET hide_activity=? WHERE id=?').run(hide_activity ? 1 : 0, req.user.id);
   const me = db.prepare('SELECT name, governorate, avatar, hide_activity FROM users WHERE id=?').get(req.user.id);
@@ -797,7 +924,7 @@ app.post('/api/me/verify/start', auth, async (req, res) => {
   const code = String(crypto.randomInt(1000, 10000));
   // stored hashed with a 10-minute life: a leaked database row is not a usable code
   db.prepare('UPDATE users SET verify_code=?, verify_expires=?, verify_attempts=0 WHERE id=?')
-    .run(hashPin(code), Date.now() + VERIFY_TTL_MS, req.user.id);
+    .run(await hashPinSlot(code), Date.now() + VERIFY_TTL_MS, req.user.id);
   const sent = noteSend(await messenger.sendCode(req.user.phone, code));
   const delivered = sent.delivered;
   // the code itself never comes back in the response unless this is the local demo
@@ -808,14 +935,14 @@ app.post('/api/me/verify/start', auth, async (req, res) => {
     ...(demoCodes() ? { demo: true, demo_code: code } : {}),
   });
 });
-app.post('/api/me/verify/confirm', auth, (req, res) => {
+app.post('/api/me/verify/confirm', auth, async (req, res) => {
   if (req.user.verified) return res.status(409).json({ error: 'already verified' });
   const rec = verifyFails.get(req.user.id) || { count: 0, reset: Date.now() + 60000 };
   if (!RL_OFF && rec.count >= 5 && rec.reset > Date.now()) return res.status(429).json({ error: 'too many attempts, try again in a minute' });
   const row = db.prepare('SELECT verify_code, verify_expires, verify_attempts FROM users WHERE id=?').get(req.user.id);
   const code = String(req.body?.code || '');
   const expired = !row?.verify_expires || Number(row.verify_expires) < Date.now();
-  const ok = !!row?.verify_code && /^\d{4}$/.test(code) && !expired && verifyPin(code, row.verify_code);
+  const ok = !!row?.verify_code && /^\d{4}$/.test(code) && !expired && await verifyPinSlot(code, row.verify_code);
   if (!ok) {
     rec.count += 1; verifyFails.set(req.user.id, rec);
     db.prepare('UPDATE users SET verify_attempts=COALESCE(verify_attempts,0)+1 WHERE id=?').run(req.user.id);
@@ -911,6 +1038,7 @@ function normAr(s) {
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ').trim();
 }
+/** @type {Array<[number, string[]]>} */
 const CATEGORY_KEYWORDS = [
   [8, ['عربيه اطفال','سرير اطفال','ملابس اطفال','عجل اطفال','ليجو','lego','عروسه','بيبي','مشايه اطفال','حفاضات','لعبه','العاب','العاب اطفال']],
   [5, ['موتوسيكل','موتسيكل','فيسبا','vespa','عربيه','عربيات','سياره','سيارات','فيرنا','verna','لانوس','هيونداي','hyundai','نيسان','nissan','كيا','kia','تويوتا','toyota','مرسيدس','mercedes','bmw','شيفروليه','سكودا','رينو','بيجو','فيات','سوزوكي','اوبل','ميتسوبيشي']],
@@ -939,20 +1067,32 @@ app.get('/api/meta/smart-suggest', (req, res) => {
   let similar = null;
   if (tokens.length) {
     const normSql = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
-    const where = tokens.map(() => `${normSql} LIKE ?`).join(' OR ');
-    const params = tokens.map(w => `%${w}%`);
-    const scope = `status='active' AND price>0 AND listing_type='sale' AND (${where})`;
-    const r = db.prepare(`SELECT COUNT(*) c, AVG(price) a, MIN(price) mn, MAX(price) mx FROM listings WHERE ${scope}`).get(...params);
-    if (r.c >= 1) {
-      const sample = db.prepare(`SELECT id, title, price FROM listings WHERE ${scope} ORDER BY views DESC, created_at DESC LIMIT 3`).all(...params);
-      similar = { count: r.c, avg: Math.round(r.a), min: r.mn, max: r.mx, sample: sample.map(s => ({ id: s.id, title: s.title, price: s.price })) };
+    const normDesc = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(description,'')),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
+    // any typed word in the title or the description, through the index on both columns
+    const orC = searchClause(tokens.map(w => [w]), ' OR ', normSql, normDesc);
+    const scope = `status='active' AND price>0 AND listing_type='sale' AND `;
+    const agg = `SELECT COUNT(*) c, AVG(price) a, MIN(price) mn, MAX(price) mx FROM listings l WHERE ${scope}`;
+    const sampleSql = `SELECT id, title, price FROM listings l WHERE ${scope}`;
+    const tail = ` ORDER BY views DESC, created_at DESC, id DESC LIMIT 3`;
+    let r = db.prepare(agg + orC.sql).get(...orC.params);
+    let rows = [];
+    if (r.c) rows = db.prepare(sampleSql + orC.sql + tail).all(...orC.params);
+    // the index answered nothing: the old substring pass runs once, so the form never loses its
+    // suggestions. It covers both columns, like the index it stands in for.
+    if (!r.c) {
+      const where = tokens.map(() => `(${normSql} LIKE ? OR ${normDesc} LIKE ?)`).join(' OR ');
+      const params = tokens.flatMap(w => [`%${w}%`, `%${w}%`]);
+      r = db.prepare(agg + `(${where})`).get(...params);
+      if (r.c) rows = db.prepare(sampleSql + `(${where})` + tail).all(...params);
     }
+    if (r.c >= 1) similar = { count: r.c, avg: Math.round(r.a), min: r.mn, max: r.mx, sample: rows.map(s => ({ id: s.id, title: s.title, price: s.price })) };
   }
   res.json({ suggested_category_id: suggested, similar });
 });
 
 // Help assistant (read-only, no external AI): answers how-to questions and searches active listings. Changes nothing.
 const ASSIST_HITS = new Map();
+/** @type {Array<[string[], string]>} */
 const ASSIST_TOPICS = [
   [['بيع','ابيع','أبيع','اعلان','إعلان','انزل','انشر','post','sell'], 'علشان تنزّل إعلان: دوس "أضف إعلان"، اكتب العنوان وهنقترح لك القسم والسعر المناسب، ضيف صور واضحة، وحدد المحافظة. الإعلان بيظهر بعد ما يتراجع.'],
   [['نصب','احتيال','امان','أمان','آمن','سلامه','سلامة','scam','safe'], 'للأمان: قابل البايع في مكان عام، افحص الحاجة قبل الدفع، ما تحوّلش فلوس قبل ما تشوف المنتج، ولو حاجة مش مظبوطة استخدم "إبلاغ" على الإعلان. صفحة "الأمان" فيها التفاصيل.'],
@@ -975,15 +1115,35 @@ app.post('/api/assistant', (req, res) => {
   const tokens = q.split(' ').filter(w => w.length >= 3 && !AR_STOP.has(w)).slice(0, 4);
   if (!tokens.length) return res.json({ answer: 'ما فهمتش السؤال. جرّب واحد من الاقتراحات.', hints, listings: [] });
   const normSql = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
-  const where = tokens.map(() => `${normSql} LIKE ?`).join(' OR ');
-  const rows = db.prepare(`SELECT id, title, price FROM listings WHERE status='active' AND (${where}) ORDER BY views DESC, created_at DESC LIMIT 3`).all(...tokens.map(w => `%${w}%`));
+  const normDesc = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(description,'')),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
+  // any typed word in the title or the description, through the index on both columns
+  const orC = searchClause(tokens.map(w => [w]), ' OR ', normSql, normDesc);
+  const pick = `SELECT id, title, price, risky FROM listings l WHERE status='active' AND `;
+  const tail = ` ORDER BY views DESC, created_at DESC, id DESC LIMIT 3`;
+  // The substring second pass is gone. It scanned every active row on a miss - 150-184ms against 34-83ms for
+  // a hit, all of it synchronous on the event loop, and the only path an anonymous caller could make
+  // expensive. The search box has its own fallback; the assistant answering "nothing matched" is honest.
+  const rows = db.prepare(pick + orC.sql + tail).all(...orC.params);
   if (!rows.length) return res.json({ answer: 'ما لقيتش إعلانات مطابقة دلوقتي. تقدر تضيف طلب في "مطلوب".', hints, listings: [] });
-  res.json({ answer: 'لقيت ' + rows.length + ' إعلان قريب:', hints, listings: rows.map(r => ({ id: r.id, title: r.title, price: r.price })) });
+  // A flagged listing is quoted back with its flag, in words: this surface shows a stranger a listing they
+  // did not go looking for, and the flag was being dropped here while every other surface rendered it.
+  const flagged = rows.filter(r => r.risky).length;
+  const warn = flagged ? ` ⚠️ وفيهم ${flagged} إعلان متبلّغ عنه كاحتمال نصب — خد بالك وماتدفعش قبل المعاينة.` : '';
+  res.json({ answer: 'لقيت ' + rows.length + ' إعلان قريب:' + warn, hints, listings: rows.map(r => ({ id: r.id, title: r.title, price: r.price, risky: !!r.risky })) });
 });
 
 app.get('/api/meta', (req, res) => {
   const demo = demoData();
-  res.json({ demo: demo.total > 0 || (process.env.SOUQ_DEMO !== '0' && process.env.NODE_ENV !== 'production'),
+  // boot_id: a test proves the server that answered is the one it started. With a fixed port a foreign
+  // server holding it answered a test that never checked whose it was, and a broken copy still read
+  // green. Gated on the harness marker, not on NODE_ENV and not on loopback (behind nginx every real
+  // client looks like 127.0.0.1, so a loopback gate would publish it in production). In production the
+  // field is ABSENT, not null and not empty, and it is never logged. A pid cannot do this job: pids recycle.
+  const bootId = process.env.SOUQ_TEST_HARNESS === '1' && process.env.SOUQ_BOOT_ID ? String(process.env.SOUQ_BOOT_ID).slice(0, 64) : null;
+  if (bootId) res.set('Cache-Control', 'no-store');
+  // scrypt_calls rides the same gate as boot_id: a test can prove the login path paid exactly one hash on
+  // every branch without timing anything. Absent in production, never logged.
+  res.json({ ...(bootId ? { boot_id: bootId, scrypt_calls: scryptCallCount() } : {}), demo: demo.total > 0 || (process.env.SOUQ_DEMO !== '0' && process.env.NODE_ENV !== 'production'),
     demo_data: { present: demo.listings > 0 || (demo.users > 0 && getSetting('demo_cleared') !== '1'), users: demo.users, listings: demo.listings, cleared: getSetting('demo_cleared') === '1' },
     real_mode: REAL_RUN,  donate_max: DONATE_MAX, donate_active_cap: DONATE_ACTIVE_CAP, donate_market_ratio: DONATE_MARKET_RATIO, donate_min_age_days: donateMinAgeDays(), 
     rate_limits: RL_OFF ? 'off' : 'on',
@@ -992,7 +1152,7 @@ app.get('/api/meta', (req, res) => {
     featured_price: Number(getSetting('featured_price', '15')),
     governorates: GOVERNORATES,
     conditions: CONDITIONS,
-    categories: db.prepare('SELECT * FROM categories ORDER BY sort').all(),
+    categories: db.prepare('SELECT * FROM categories ORDER BY sort').all().map(c => ({ ...c, rent_allowed: RENT_CATEGORIES.includes(c.slug) })),
     category_attrs: CATEGORY_ATTRS,
   });
 });
@@ -1053,11 +1213,22 @@ app.get('/api/search/suggest', (req, res) => {
   const nq = normAr(asciiDigits(raw));
   if (nq.length < 2) return res.json({ suggestions: [], categories: [] });
   const norm = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(title),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
+  const normDesc = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(description,'')),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
   const toks = nq.split(' ').filter(Boolean).slice(0, 4);
-  // every typed word (or a synonym of it) must appear; titles that start with the typed text come first
-  const conds = toks.map(w => `(${expand(w).map(() => `${norm} LIKE ? ESCAPE '\\'`).join(' OR ')})`).join(' AND ');
-  const ps = toks.flatMap(w => expand(w).map(v => `%${v.replace(/[%_\\]/g, m => '\\' + m)}%`));
-  const rows = db.prepare(`SELECT id, title, price FROM listings WHERE status='active' AND ${conds} ORDER BY (${norm} LIKE ? ESCAPE '\\') DESC, featured DESC, views DESC, id DESC LIMIT 6`).all(...ps, `${nq.replace(/[%_\\]/g, m => '\\' + m)}%`);
+  // every typed word (or a synonym of it) must appear in the title or the description, through the
+  // index on both columns; titles that start with the typed text still come first
+  const sugGroups = toks.map(w => expand(w).map(v => normAr(v)).filter(Boolean));
+  const sug = searchClause(sugGroups, ' AND ', norm, normDesc);
+  const sugSql = `SELECT id, title, price FROM listings l WHERE status='active' AND `;
+  const sugOrder = ` ORDER BY (instr(${norm}, ?) = 1) DESC, featured DESC, views DESC, id DESC LIMIT 6`;
+  let rows = db.prepare(sugSql + sug.sql + sugOrder).all(...sug.params, nq);
+  // a suggestion box that goes empty where it used to suggest something is worse than a slow one: when
+  // the index answers nothing, the old substring pass runs once, over the same two columns
+  if (!rows.length) {
+    const conds = toks.map(w => `(${expand(w).map(() => `${norm} LIKE ? ESCAPE '\\' OR ${normDesc} LIKE ? ESCAPE '\\'`).join(' OR ')})`).join(' AND ');
+    const ps = toks.flatMap(w => expand(w).flatMap(v => { const p = `%${v.replace(/[%_\\]/g, m => '\\' + m)}%`; return [p, p]; }));
+    rows = db.prepare(`${sugSql}${conds}${sugOrder}`).all(...ps, `${nq.replace(/[%_\\]/g, m => '\\' + m)}%`);
+  }
   const cats = db.prepare('SELECT id, name_ar FROM categories').all().filter(c => normAr(c.name_ar).includes(nq)).slice(0, 3);
   let did_you_mean = null;
   if (!rows.length) { const v = vocabulary(); const fixed = toks.map(w => closest(w, v) || w); if (fixed.join(' ') !== toks.join(' ')) did_you_mean = fixed.join(' '); }
@@ -1084,23 +1255,33 @@ app.get('/api/listings', async (req, res) => {
   if (typeof q === 'string' && q.length > 64) return res.status(400).json({ error: 'query too long' });
   const where = [];
   const params = [];
-  const scoreParams = [];
   const viewer = status === 'all' ? optionalUser(req) : null;
   const wantStatus = status === 'all' ? null : 'active';
   if (wantStatus) { where.push('l.status=?'); params.push(wantStatus); }
   else if (!(viewer && viewer.is_admin)) where.push("l.status IN ('active','sold')"); // moderated listings never leak to the public
-  let scoreExpr = null;
   let meiliIds = null;
   let qClause = null, correctedQ = null, relaxed = false;
-  if (q) {
+  // A query with nothing searchable left in it - spaces, punctuation only, an emoji - is not a search.
+  // It used to fall through to the no-token substring branch below and come back as an empty page,
+  // which reads as a bug to whoever typed "%" or "   " and pressed search. normAr strips every
+  // character that is not a letter, a digit or a space, so all of those normalize to the empty string
+  // (measured 10:28: '%' -> '', '_' -> '', '   ' -> '', "\"'*(" -> '', emoji -> ''). An empty box and
+  // such a query now return the same feed.
+  const qNorm = typeof q === 'string' ? normAr(asciiDigits(q)) : '';
+  if (qNorm) {
     // M55 tokenized normalized-Arabic search: every token must hit title or description (AND across
     // tokens, OR across fields), matched on normalized forms so ايفون finds آيفون and ة/ه unify.
     // Fallback to the legacy contiguous LIKE for queries with no usable token (e.g. 1-char).
     const normSql = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(l.title),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
     const normDesc = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE(l.description,'')),'\u0623','\u0627'),'\u0625','\u0627'),'\u0622','\u0627'),'\u0629','\u0647'),'\u0649','\u064A')";
-    const nq0 = normAr(asciiDigits(q));
+    const nq0 = qNorm;
     let toks = nq0.split(' ').filter(w => w.length >= 2).slice(0, 4);
-    const hit = (w) => expand(w).some(v => db.prepare(`SELECT 1 FROM listings l WHERE l.status='active' AND (${normSql} LIKE ? OR ${normDesc} LIKE ?) LIMIT 1`).get(`%${v}%`, `%${v}%`));
+    // The same question, asked of the search index instead of a table scan: does this word exist in
+    // anything active? On a word that matches nothing the LIKE version walked every active row (93ms on
+    // 100,000 listings); this one is 0.01ms. Tokens come out of normAr as letters, digits and spaces
+    // only, so nothing here can be read as an FTS operator; they are quoted anyway.
+    const ftsQuery = (words) => words.map(v => `"${String(v).replace(/"/g, '')}"`).join(' OR ');
+    const hit = (w) => !!db.prepare("SELECT 1 FROM listings_fts f JOIN listings l ON l.id=f.rowid WHERE listings_fts MATCH ? AND l.status='active' LIMIT 1").get(ftsQuery(expand(w)));
     // typo tolerance: a word that matches nothing is replaced by the closest word used in active titles
     if (toks.length && !meiliEnabled()) {
       let vocab = null; const fixed = [];
@@ -1120,26 +1301,39 @@ app.get('/api/listings', async (req, res) => {
       where.push(meiliIds.length ? `l.id IN (${meiliIds.map(() => '?').join(',')})` : '0');
       params.push(...meiliIds);
     } else if (toks.length) {
-      // each word may match any of its synonyms (ايفون / iphone / آيفون); all words must match (AND)
-      const clause = (join) => toks.map(w => { const vs = expand(w); return `(${vs.map(() => `${normSql} LIKE ? OR ${normDesc} LIKE ?`).join(' OR ')})`; }).join(join);
-      const clauseParams = toks.flatMap(w => expand(w).flatMap(v => [`%${v}%`, `%${v}%`]));
-      qClause = { and: clause(' AND '), or: clause(' OR '), params: clauseParams, n: toks.length };
-      where.push('@@Q@@'); params.push(...clauseParams);
+      // each word may match any of its synonyms (ايفون / iphone / آيفون); all words must match (AND).
+      // The match runs on listings_fts, which has been kept current by triggers since migration 14 and
+      // stores the same letter folding this route applies (أإآ -> ا, ة -> ه, ى -> ي, Arabic-Indic digits
+      // to ASCII). One subquery per word, so a word that matches nothing costs one index lookup instead
+      // of a scan of every active row.
+      // every word (or one of its synonyms) must match, in the title or in the description, through the
+      // index. A word shorter than FTS_MIN has no entry under the trigram tokenizer - a MATCH on it
+      // returns zero rows without raising - so searchClause answers that word with instr over the rows
+      // instead of losing the search. The two joins carry their own parameter lists: the MATCH string
+      // differs between AND and OR, so they cannot share one array.
+      const groups = toks.map(w => expand(w).map(v => normAr(v)).filter(Boolean));
+      const scAnd = searchClause(groups, ' AND ', normSql, normDesc);
+      const scOr = searchClause(groups, ' OR ', normSql, normDesc);
+      const qAt = params.length;
+      qClause = { and: scAnd.sql, or: scOr.sql, params: scAnd.params, orParams: scOr.params, at: qAt, n: toks.length };
+      where.push('@@Q@@'); params.push(...scAnd.params);
     } else {
-      where.push('(l.title LIKE ? OR l.description LIKE ?)'); params.push(`%${q}%`, `%${q}%`);
+      // % and _ are LIKE wildcards, and this is the last LIKE left in the listings search. After normAr
+      // they cannot reach here from a user query (both normalize to a space and then disappear), so this
+      // escape is defence in depth rather than the thing that decides the result - the same escape the
+      // suggest path already uses. It is NOT verified by running, because it is unreachable today.
+      const pat = `%${qNorm.replace(/[%_\\]/g, (m) => '\\' + m)}%`;
+      where.push("(l.title LIKE ? ESCAPE '\\' OR l.description LIKE ? ESCAPE '\\')"); params.push(pat, pat);
     }
     // relevance scoring: title token = 3, description token = 1, full normalized phrase in title = +8,
-    // recency (<7 days) = +2, popularity = +min(views/50, 3). Applied only when no explicit sort.
-    const parts = [];
-    for (const w of toks) {
-      const vs = expand(w);
-      parts.push(`(CASE WHEN ${vs.map(() => `${normSql} LIKE ?`).join(' OR ')} THEN 3 WHEN ${vs.map(() => `${normDesc} LIKE ?`).join(' OR ')} THEN 1 ELSE 0 END)`);
-      scoreParams.push(...vs.map(v => `%${v}%`), ...vs.map(v => `%${v}%`));
-    }
-    if (nq.length >= 4) { parts.push(`(CASE WHEN ${normSql} LIKE ? THEN 8 ELSE 0 END)`); scoreParams.push(`%${nq}%`); }
-    parts.push("(CASE WHEN l.created_at >= datetime('now','-7 days') THEN 2 ELSE 0 END)");
-    parts.push('MIN(l.views/50, 3)');
-    if (toks.length && !meiliIds) scoreExpr = parts.join(' + ');
+    // recency (<7 days) = +2, popularity = +min(views/50, 3).
+    //
+    // The score is no longer used to order results: ordering is the feed order, deliberately. Measured
+    // on 100,000 listings, a word that matches every listing took 271.89 ms (median) and 278.68 ms (p95)
+    // ordered by score, against 0.09 ms ordered by the feed index - worse than the LIKE search it was
+    // meant to replace. The feed order is also what a buyer sees today, so changing it is a product
+    // decision, not a performance one. When relevance ranking comes back it comes behind a
+    // candidate-count gate (a LIMIT 2001 probe was measured at 0.53-0.94 ms, p95 1.27).
   }
   if (false) {
     const term = '';
@@ -1176,12 +1370,13 @@ app.get('/api/listings', async (req, res) => {
   if (req.query.seller) { where.push('l.user_id=?'); params.push(Number(req.query.seller)); }
   if (featured === '1') where.push('l.featured=1');
   if (req.query.verified === '1') where.push('EXISTS (SELECT 1 FROM users vu WHERE vu.id=l.user_id AND vu.verified=1)');
-  let order = 'l.featured DESC, l.created_at DESC';
-  if (scoreExpr && !sort) order = `(${scoreExpr}) DESC, l.featured DESC, l.created_at DESC`;
-  if (sort === 'price_asc') order = 'l.price ASC';
-  if (sort === 'price_desc') order = 'l.price DESC';
-  if (sort === 'newest') order = 'l.created_at DESC';
-  if (sort === 'views') order = 'l.views DESC';
+  // Every order ends with `l.id DESC`. Without a final tiebreaker two listings created in the same
+  // second come back in whatever order the plan produces, so the same search can shuffle between pages.
+  let order = 'l.featured DESC, l.created_at DESC, l.id DESC';
+  if (sort === 'price_asc') order = 'l.price ASC, l.id DESC';
+  if (sort === 'price_desc') order = 'l.price DESC, l.id DESC';
+  if (sort === 'newest') order = 'l.created_at DESC, l.id DESC';
+  if (sort === 'views') order = 'l.views DESC, l.id DESC';
   if (meiliIds && meiliIds.length && !sort) order = `CASE l.id ${meiliIds.map((id, i) => `WHEN ${Number(id)} THEN ${i}`).join(' ')} END, l.featured DESC`;
   let nearGov = null;
   if (sort === 'near') {
@@ -1193,13 +1388,25 @@ app.get('/api/listings', async (req, res) => {
   const mkBase = (qsql) => `FROM listings l ${where.length ? 'WHERE ' + where.map(w => w === '@@Q@@' ? `(${qsql})` : w).join(' AND ') : ''}`;
   let base = mkBase(qClause ? qClause.and : '');
   let total = db.prepare(`SELECT COUNT(*) c ${base}`).get(...params).c;
+  // the relaxed pass carries its own parameter list, because the MATCH string it binds is the OR one
+  let qParams = params;
   // nothing matches every word: show listings that match some of the words, and say so
-  if (!total && qClause && (qClause.n||0) > 1) { base = mkBase(qClause.or); total = db.prepare(`SELECT COUNT(*) c ${base}`).get(...params).c; relaxed = total > 0; }
+  if (!total && qClause && (qClause.n||0) > 1) {
+    // the OR pass binds the same filters in the same order and swaps only the query's own parameters,
+    // which sit at a known offset: every other filter keeps its value
+    const orParams = Array.isArray(qClause.orParams) && typeof qClause.at === 'number'
+      ? [...params.slice(0, qClause.at), ...qClause.orParams, ...params.slice(qClause.at + qClause.params.length)]
+      : params;
+    base = mkBase(qClause.or);
+    total = db.prepare(`SELECT COUNT(*) c ${base}`).get(...orParams).c;
+    if (total) qParams = orParams;
+    relaxed = total > 0;
+  }
   // only searches that found something feed the trending list (stops junk and abuse from polluting it)
   if (q && total > 0 && !status && String(q).trim().length >= 2 && String(q).trim().length <= 40 && !/[<>]|https?:|www\./i.test(String(q)) && searchTermOk(req.ip)) {
     db.prepare("INSERT INTO search_terms (q, count, last_at) VALUES (?, 1, datetime('now')) ON CONFLICT(q) DO UPDATE SET count=count+1, last_at=datetime('now')").run(normAr(asciiDigits(q)).slice(0, 40));
   }
-  const finalParams = (scoreExpr && !sort) ? [...params, ...scoreParams] : params;
+  const finalParams = qParams;
   const rows = db.prepare(`SELECT l.* ${base} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...finalParams, ...(nearGov ? [nearGov] : []), PAGE_SIZE, (page - 1) * PAGE_SIZE);
   const user = optionalUser(req);
   res.json({ count: total, page, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), ...(correctedQ ? { corrected_q: correctedQ } : {}), ...(relaxed ? { relaxed: true } : {}), listings: rows.map(l => listingCard(l, user?.id)) });
@@ -1341,6 +1548,11 @@ function validateListingBody(b) {
   const errors = [];
   if (!b.title || String(b.title).trim().length < 3 || String(b.title).trim().length > 120) errors.push('title');
   if (b.price === undefined || b.price === null || !Number.isFinite(Number(b.price)) || Number(b.price) < 0 || Number(b.price) > 1e9) errors.push('price');
+  // A pound value with a fraction of a piastre cannot be stored: the column is REAL and the money trigger
+  // multiplies it by 100, so 250.004 would become 25000.4 in the column that is supposed to hold piastres.
+  // This is the same rule the counter-offer path already applies (money.js isWholePaisa); a price is a
+  // money value, so it gets the same rule rather than a second, weaker one.
+  else if (!isWholePaisa(Number(b.price))) errors.push('price');
   if (!b.category_id || !db.prepare('SELECT 1 FROM categories WHERE id=?').get(Number(b.category_id))) errors.push('category');
   if (b.condition && !CONDITIONS.includes(b.condition)) errors.push('condition');
   if (b.governorate && !GOVERNORATES.includes(b.governorate)) errors.push('governorate');
@@ -1350,29 +1562,50 @@ function validateListingBody(b) {
     if (!Number.isInteger(pr) || pr < 1 || pr > DONATE_MAX) errors.push('donate_price');
   }
   if (b.listing_type === 'rent') {
+    const slug = b.category_id ? (db.prepare('SELECT slug FROM categories WHERE id=?').get(Number(b.category_id)) || {}).slug : null;
+    if (slug && !RENT_CATEGORIES.includes(slug)) errors.push('listing_type');
     if (!RENT_PERIODS.includes(b.rent_period)) errors.push('rent_period');
     if (b.rent_min !== undefined && b.rent_min !== null && (!Number.isInteger(Number(b.rent_min)) || Number(b.rent_min) < 1)) errors.push('rent_min');
     if (b.rent_max !== undefined && b.rent_max !== null && (!Number.isInteger(Number(b.rent_max)) || Number(b.rent_max) < 1)) errors.push('rent_max');
     if (b.rent_min && b.rent_max && Number(b.rent_max) < Number(b.rent_min)) errors.push('rent_max');
-    if (b.rent_deposit !== undefined && b.rent_deposit !== null && (isNaN(Number(b.rent_deposit)) || Number(b.rent_deposit) < 0)) errors.push('rent_deposit');
+    // A deposit is a money value like the price, so it gets the price's rule: a fraction of a piastre
+    // cannot be stored. It used to check only isNaN and >= 0, so 250.004 was accepted and the pounds
+    // column held 250.004 while its twin held 25000 - two numbers for one deposit.
+    if (b.rent_deposit !== undefined && b.rent_deposit !== null && (isNaN(Number(b.rent_deposit)) || Number(b.rent_deposit) < 0 || !isWholePaisa(Number(b.rent_deposit)))) errors.push('rent_deposit');
   }
   return errors;
 }
 
+
 // M59 wanted-match alerts: when a new listing matches an open wanted post (same category, within
 // budget, and at least one significant shared normalized title token), notify the wanter.
+// One place that decides what a stranger reads about a listing. The scam flag has to reach the BODY, not a
+// badge in a list component: notify() stores title and body and pushes those same two strings, so a warning
+// added at the render site is lost in the push. Every surface that quotes a listing to someone who has not
+// seen it calls this, so the fifth surface gets the warning for free instead of being forgotten.
+const RISKY_NOTE = '⚠️ الإعلان ده متبلّغ عنه كاحتمال نصب — خد بالك وماتدفعش قبل المعاينة';
+function listingNotice(l, title, body) {
+  return { title: l.risky ? `⚠️ ${title}` : title, body: l.risky ? `${body} · ${RISKY_NOTE}` : body };
+}
+
 function matchWantedPosts(listingId) {
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(listingId);
   if (!l) return;
   const ltoks = new Set(normAr(l.title).split(' ').filter(w => w.length >= 3 && !AR_STOP.has(w)));
   if (!ltoks.size) return;
-  const wants = db.prepare("SELECT * FROM wanted_posts WHERE status='open' AND category_id=? AND user_id != ? AND (max_budget = 0 OR max_budget >= ?)")
-    .all(l.category_id, l.user_id, l.price);
+  // Compared on the piastre twins, not on the REAL pounds columns. This decides who is told about a
+  // listing, so a wrong answer either notifies someone about something they cannot afford or hides
+  // something they could. Note the sentinel: max_budget = 0 means "no budget stated", and
+  // max_budget_minor is 0 for both that and a stated budget of zero - two different facts wearing the
+  // same number - so the sentinel is read from the pounds column, where the difference is still visible.
+  const wants = db.prepare("SELECT * FROM wanted_posts WHERE status='open' AND category_id=? AND user_id != ? AND (max_budget = 0 OR COALESCE(max_budget_minor, CAST(ROUND(max_budget * 100) AS INTEGER)) >= ?)")
+    .all(l.category_id, l.user_id, Number.isInteger(l.price_minor) ? l.price_minor : Math.round(Number(l.price || 0) * 100));
   for (const w of wants) {
     const wtoks = normAr(w.title).split(' ').filter(t => t.length >= 3 && !AR_STOP.has(t));
     if (!wtoks.some(t => ltoks.has(t))) continue;
-    notify(w.user_id, 'wanted', 'حاجة طلبتها اتنشرت دلوقتي 🎯',
-      `«${l.title}» بـ ${l.price > 0 ? l.price.toLocaleString('ar-EG') + ' ج.م' : 'السعر عند الاتفاق'} — شبه طلبك «${w.title}»`, `/listing/${l.id}`);
+    const n = listingNotice(l, 'حاجة طلبتها اتنشرت دلوقتي 🎯',
+      `«${l.title}» بـ ${l.price > 0 ? egp(l.price) : 'السعر عند الاتفاق'} — شبه طلبك «${w.title}»`);
+    notify(w.user_id, 'wanted', n.title, n.body, `/listing/${l.id}`);
   }
 }
 
@@ -1390,9 +1623,23 @@ app.post('/api/listings', auth, async (req, res) => {
   const catSlug = db.prepare('SELECT slug FROM categories WHERE id=?').get(Number(b.category_id))?.slug || '';
   const av = validateAttrs(catSlug, b.attrs);
   if (!av.ok) return res.status(400).json({ error: 'invalid attrs', detail: av.error });
-  const sani = await sanitizeImageList(b.images, req.user.id);
+  let sani;
+  try { sani = await sanitizeImageList(b.images, req.user.id, { checkPath: (url) => checkUploadedImagePath(req.user.id, url, UPLOADS_DIR) }); }
+  catch (e) { if (isBusyError(e)) return queueFull(res); throw e; }
   if (!RL_OFF && sani.rateLimited) return res.status(429).json({ error: 'rate limited', retry: '10 دقايق (رفع صور)' });
+  if (sani.error) return res.status(sani.error.status).json(sani.error.body);
   const images = sani.images;
+  // quota before anything is written: the account keeps what it has, it just cannot add more
+  if (overQuota(req.user.id, dataUrlBytes(images))) return res.status(413).json(quotaBody(req.user.id));
+  // Re-encode every data-URL image here, above the transaction. db.transaction takes a synchronous
+  // callback, so an await inside it does not fail at runtime: it fails to parse, and the whole server
+  // stops booting. That happened once; the boot check in tests/upload-guards.test.mjs exists because of it.
+  const savedImages = new Map();
+  for (const item of images) {
+    if (typeof item === 'string' && item.startsWith('/uploads/')) continue;
+    const savedName = await saveDataUrlImage(item, UPLOADS_DIR);
+    if (savedName) savedImages.set(item, savedName);
+  }
   const risky = scanScam(`${b.title} ${b.description || ''}`);
   const tx = db.transaction(() => {
     const id = db.prepare(`INSERT INTO listings(user_id,title,description,price,negotiable,category_id,condition,governorate,city,risky,listing_type,rent_period,rent_min,rent_max,rent_deposit,attrs)
@@ -1408,9 +1655,21 @@ app.post('/api/listings', auth, async (req, res) => {
     ).lastInsertRowid;
     db.prepare('INSERT INTO price_history(listing_id,price) VALUES (?,?)').run(id, Number(b.price));
     let pos = 0;
-    for (const dataUrl of images) {
-      const fname = saveDataUrlImage(dataUrl, UPLOADS_DIR);
-      if (fname) db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(id, fname, pos++);
+    // An image is either a data URL (the web client) or a path this server already produced through
+    // POST /api/uploads (the mobile clients). The second kind used to be handed to saveDataUrlImage,
+    // which returns null for anything that is not a data URL, so a photo uploaded from the phone was
+    // silently dropped from the listing. The edit route always handled both; this one now does too.
+    for (const item of images) {
+      if (typeof item === 'string' && item.startsWith('/uploads/')) {
+        // the row already exists: POST /api/uploads wrote it when the file arrived
+        db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(id, item.slice('/uploads/'.length), pos++);
+      } else {
+        const fname = savedImages.get(item) || null; // re-encoded above, before the transaction
+        if (fname) {
+          db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(id, fname, pos++);
+          recordMedia({ userId: req.user.id, kind: 'listing', key: '/uploads/' + fname, bytes: fileBytes(UPLOADS_DIR, fname), checksum: fileChecksum(UPLOADS_DIR, fname) });
+        }
+      }
     }
     return id;
   });
@@ -1464,8 +1723,20 @@ app.post('/api/listings/:id/rent-requests', auth, (req, res) => {
     rate = Number(b.proposed_rate);
     if (!isFinite(rate) || rate <= 0 || rate > l.price) return res.status(400).json({ error: 'invalid fields', fields: ['proposed_rate'] });
     if (rate < l.price * 0.3) return res.status(400).json({ error: 'proposed rate too low', fields: ['proposed_rate'] });
+    // This is the only money path that used to edit the number instead of refusing it: 250.004 was
+    // rounded to 250.00 and the seller was notified of the rounded rate, so the renter's offer changed by
+    // an amount they never saw. The rate is a money value like a price, and it is refused the same way.
+    if (!isWholePaisa(rate)) return res.status(400).json({ error: 'proposed rate is not a whole number of piastres', fields: ['proposed_rate'] });
   }
-  const total = Math.round(rate * periods);
+  // The total has to be the rate times the periods it covers, exactly. It used to be
+  // Math.round(rate * periods), so a rate of 250.75 over 3 periods stored 752 while rate_minor x periods
+  // is 75,225 piastres: the request did not equal its own rate times its duration, and its two money
+  // columns disagreed by a pound. Rounding once to the piastre and multiplying by an integer count keeps
+  // rate, total and both minor twins exact, so the rounding happens where the money starts.
+  const rateMinor = Math.round(rate * MINOR_PER_EGP);
+  rate = rateMinor / MINOR_PER_EGP;
+  const totalMinor = rateMinor * periods;
+  const total = totalMinor / MINOR_PER_EGP;
   const note = String(b.note || '').slice(0, 300);
   const id = db.prepare('INSERT INTO rent_requests(listing_id,renter_id,start_date,periods,total,rate,note) VALUES (?,?,?,?,?,?,?)').run(l.id, req.user.id, sd, periods, total, rate, note).lastInsertRowid;
   db.prepare('INSERT OR IGNORE INTO conversations(listing_id,buyer_id,seller_id) VALUES (?,?,?)').run(l.id, req.user.id, l.user_id);
@@ -1529,8 +1800,9 @@ function matchSavedSearches(listingId) {
     if (q.condition && q.condition !== l.condition) continue;
     if (q.min_price !== undefined && q.min_price !== '' && l.price < Number(q.min_price)) continue;
     if (q.max_price !== undefined && q.max_price !== '' && l.price > Number(q.max_price)) continue;
-    notify(ss.user_id, 'saved_search', `إعلان جديد يطابق بحثك «${ss.label}» 🔔`,
-      `«${l.title}» بـ ${l.price > 0 ? l.price.toLocaleString('ar-EG') + ' ج.م' : 'السعر عند الاتفاق'}`, `/listing/${l.id}`);
+    const n = listingNotice(l, `إعلان جديد يطابق بحثك «${ss.label}» 🔔`,
+      `«${l.title}» بـ ${l.price > 0 ? egp(l.price) : 'السعر عند الاتفاق'}`);
+    notify(ss.user_id, 'saved_search', n.title, n.body, `/listing/${l.id}`);
   }
 }
 
@@ -1542,9 +1814,14 @@ app.put('/api/listings/:id', auth, async (req, res) => {
   const errors = validateListingBody({ ...l, ...b, category_id: b.category_id ?? l.category_id });
   if (errors.length) return res.status(400).json({ error: 'invalid fields', fields: errors });
   if (Array.isArray(b.images)) {
-    const sani = await sanitizeImageList(b.images, req.user.id);
+    // sanitizeImageList already judged every /uploads/ path (type, existence, ownership)
+    let sani;
+  try { sani = await sanitizeImageList(b.images, req.user.id, { checkPath: (url) => checkUploadedImagePath(req.user.id, url, UPLOADS_DIR) }); }
+  catch (e) { if (isBusyError(e)) return queueFull(res); throw e; }
     if (!RL_OFF && sani.rateLimited) return res.status(429).json({ error: 'rate limited', retry: '10 دقايق (رفع صور)' });
+    if (sani.error) return res.status(sani.error.status).json(sani.error.body);
     b.images = sani.images;
+    if (overQuota(req.user.id, dataUrlBytes(b.images))) return res.status(413).json(quotaBody(req.user.id));
   }
   const editSlug = db.prepare('SELECT slug FROM categories WHERE id=?').get(Number(b.category_id ?? l.category_id))?.slug || '';
   const currentAttrs = (() => { try { return JSON.parse(l.attrs || '{}'); } catch { return {}; } })();
@@ -1568,19 +1845,29 @@ app.put('/api/listings/:id', auth, async (req, res) => {
       JSON.stringify(av.clean),
       l.id);
   if (Array.isArray(b.images)) {
-    db.prepare('DELETE FROM listing_images WHERE listing_id=?').run(l.id);
-    let pos = 0;
-    for (const dataUrl of b.images.slice(0, 8)) {
-      if (typeof dataUrl === 'string' && dataUrl.startsWith('/uploads/')) {
-        const fname = dataUrl.replace('/uploads/', '');
-        if (/^[\w.-]+$/.test(fname)) {
-          db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(l.id, fname, pos++);
-        }
-      } else {
-        const fname = saveDataUrlImage(dataUrl, UPLOADS_DIR);
-        if (fname) db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(l.id, fname, pos++);
-      }
+    // every path here was already judged by sanitizeImageList above, so this only splits the list;
+    // nothing is deleted until the whole list is known to be good
+    const keep = b.images.slice(0, 8).map((x) => (typeof x === 'string' && x.startsWith('/uploads/') ? { path: x.replace('/uploads/', '') } : { data: x }));
+    // Re-encode the new images BEFORE the write. An await between the DELETE and the INSERT let two
+    // concurrent edits interleave on (listing_id, position) and produced UNIQUE constraint failures
+    // (measured: 20 simultaneous edits -> 2x200 + 18x500). Encoding first makes the write synchronous,
+    // so the transaction below cannot be interleaved.
+    const ready = [];
+    for (const item of keep) {
+      if (item.path) { ready.push({ fname: item.path }); continue; }
+      let fname = null;
+      try { fname = await saveDataUrlImage(item.data, UPLOADS_DIR); }
+      catch (e) { if (isBusyError(e)) return queueFull(res); throw e; }
+      if (fname) ready.push({ fname, isNew: true });
     }
+    db.transaction(() => {
+      db.prepare('DELETE FROM listing_images WHERE listing_id=?').run(l.id);
+      let pos = 0;
+      for (const r of ready) {
+        db.prepare('INSERT INTO listing_images(listing_id,filename,position) VALUES (?,?,?)').run(l.id, r.fname, pos++);
+        if (r.isNew) recordMedia({ userId: req.user.id, kind: 'listing', key: '/uploads/' + r.fname, bytes: fileBytes(UPLOADS_DIR, r.fname), checksum: fileChecksum(UPLOADS_DIR, r.fname) });
+      }
+    })();
   }
   // price-drop alerts: everyone who favorited this active listing (except the seller) hears about a real price cut
   if (b.price !== undefined && l.status === 'active' && newPrice > 0 && l.price > 0 && newPrice < l.price) {
@@ -1588,7 +1875,7 @@ app.put('/api/listings/:id', auth, async (req, res) => {
     const title = String(b.title ?? l.title).trim();
     for (const f of favs) {
       notify(f.user_id, 'price_drop', `السعر نزل 📉 «${title}»`,
-        `من ${l.price.toLocaleString('en')} لـ ${newPrice.toLocaleString('en')} ج.م — إعلان في مفضلتك بقى أرخص`, `/listing/${l.id}`);
+        `من ${num(l.price, 'en')} لـ ${num(newPrice, 'en')} ج.م — إعلان في مفضلتك بقى أرخص`, `/listing/${l.id}`);
     }
   }
   if (typeChanged) {
@@ -1597,7 +1884,7 @@ app.put('/api/listings/:id', auth, async (req, res) => {
     db.prepare('INSERT INTO audit_log(admin_id, action, target_type, target_id, detail) VALUES (?,?,?,?,?)')
       .run(null, 'listing_type_change', 'listing', l.id, JSON.stringify({ from: l.listing_type, to: newType, by: req.user.id, status: l.status }))
       ;
-    if (l.status === 'active') db.prepare("UPDATE listings SET status='pending' WHERE id=?").run(l.id);
+    if (l.status === 'active') db.prepare("UPDATE listings SET status='pending', review_reason='type_change' WHERE id=?").run(l.id);
     return res.status(202).json({ ok: true, review: true, status: l.status === 'active' ? 'pending' : l.status, from: l.listing_type, to: newType });
   }
   res.json({ ok: true });
@@ -1607,45 +1894,116 @@ app.delete('/api/listings/:id', auth, (req, res) => {
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(req.params.id);
   if (!l) return res.status(404).json({ error: 'not found' });
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
+  // A moderation case outlives the ad it is about. Deleting the row would null the case's listing_id
+  // (reports.listing_id is ON DELETE SET NULL), so the queue would keep the reason and lose the ad.
+  // Soft delete keeps the link: every read path filters `deleted_at IS NULL`, so the ad still leaves
+  // the market for everyone; only the case keeps pointing at it.
+  const openCases = db.prepare("SELECT COUNT(*) c FROM reports WHERE listing_id=? AND status='open'").get(l.id).c;
+  if (openCases > 0) {
+    db.prepare("UPDATE listings SET status='deleted', deleted_at=datetime('now') WHERE id=?").run(l.id);
+    return res.json({ ok: true, soft: true, open_reports: openCases });
+  }
   db.prepare('DELETE FROM listings WHERE id=?').run(l.id);
   res.json({ ok: true });
 });
+
+// ---------- sale cycle (migration 30) ----------
+// A cycle token says only "these rows belong to the same sale cycle". It is minted when a cycle starts - a fresh
+// offer, a direct mark-sold, or a repost of a sold listing - and copied onto the offers made in that cycle and the
+// sale written for it. Existing rows are NULL = untracked and are never given a value: a listing may already have
+// lost a sale to the old one-row-per-listing rule, so nothing stored can prove which cycle a row belongs to.
+function cycleOf(listing) {
+  return listing && listing.sale_cycle !== null && listing.sale_cycle !== undefined ? Number(listing.sale_cycle) : null;
+}
+function nextCycleToken(listingId) {
+  const max = db.prepare('SELECT MAX(sale_cycle) AS m FROM sales WHERE listing_id=?').get(listingId).m;
+  return (max === null || max === undefined ? 0 : Number(max)) + 1;
+}
+// Lazy: an untracked listing gets a token the first time something starts a cycle on it. Never reuses a token.
+function mintCycle(listingId) {
+  const l = db.prepare('SELECT id, sale_cycle FROM listings WHERE id=?').get(listingId);
+  if (!l) return null;
+  const existing = cycleOf(l);
+  if (existing !== null) return existing;
+  db.prepare('UPDATE listings SET sale_cycle=? WHERE id=? AND sale_cycle IS NULL').run(nextCycleToken(listingId), listingId);
+  return cycleOf(db.prepare('SELECT sale_cycle FROM listings WHERE id=?').get(listingId));
+}
 
 app.post('/api/listings/:id/sold', auth, (req, res) => {
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(req.params.id);
   if (!l) return res.status(404).json({ error: 'not found' });
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
-  if (l.status === 'sold') return res.status(400).json({ error: 'already sold' });
+  // A repeat of this request is a stable outcome: the sale row of the current cycle is returned as it stands,
+  // nothing is rewritten and no second row is written.
+  if (l.status === 'sold') {
+    const existing = db.prepare('SELECT id, offer_id FROM sales WHERE listing_id=? AND sale_cycle IS ? ORDER BY id DESC LIMIT 1')
+      .get(l.id, cycleOf(l));
+    // The answer is the sale as it stands, link included: a retried handover must hand back the same
+    // offer id it wrote the first time, or the buyer's confirmation has nothing to point at.
+    return res.json({ ok: true, already: true, sale_id: existing ? existing.id : null, handover_offer_id: existing ? existing.offer_id : null });
+  }
   if (!req.user.is_admin && ['hidden', 'rejected'].includes(l.status)) return res.status(403).json({ error: 'under moderation' });
   // P1: marking a listing sold is the seller's claim, so it moves no counter on its own. Passing a
   // buyer_id (the symbolic-price handover) opens an accepted record the buyer confirms.
   const buyerId = Number(req.body?.buyer_id) || null;
-  // The handover row and the status flip are one write. Two separate statements could leave a
-  // recorded handover on a listing that is still active, or a sold listing with no handover at all,
-  // so both go inside a single transaction and the notification is sent only after it commits.
+  // Optional: the cycle the caller believes it is acting on. A caller that does not send it keeps the old
+  // behaviour (the status guards below), which cannot advance a cycle twice on its own.
+  // Three states, not two. The field ABSENT means a caller that does not track cycles: it keeps the old
+  // status guards. The field present but null means "I am looking at an ad that has no cycle yet", which is
+  // what a page opened before the first sale sends - and that page must not be allowed to act after the ad
+  // has been sold and relisted underneath it. Any other value is the cycle the caller believes it sees.
+  const sentExpected = req.body ? Object.prototype.hasOwnProperty.call(req.body, 'expected_cycle') : false;
+  const expected = !sentExpected ? undefined
+    : (req.body.expected_cycle === null ? null : Number(req.body.expected_cycle));
   let handoverId = null;
+  let saleId = null;
+  let cycle = null;
   if (buyerId) {
     if (buyerId === l.user_id) return res.status(400).json({ error: 'buyer cannot be the owner' });
     const conv = db.prepare('SELECT id FROM conversations WHERE listing_id=? AND buyer_id=?').get(l.id, buyerId);
     if (!conv) return res.status(400).json({ error: 'no conversation with that buyer' });
   }
   const sellWithHandover = db.transaction(() => {
+    // Re-read inside the write: the row that was checked a moment ago may already be sold by another request.
+    const now = db.prepare('SELECT * FROM listings WHERE id=?').get(l.id);
+    if (!now || now.status === 'sold') throw Object.assign(new Error('listing changed under us'), { code: 'CONFLICT' });
+    if (expected !== undefined && cycleOf(now) !== expected) throw Object.assign(new Error('stale cycle'), { code: 'STALE_CYCLE' });
+    cycle = mintCycle(l.id);
     let id = null;
     if (buyerId) {
-      id = db.prepare("INSERT INTO offers(listing_id,buyer_id,seller_id,amount,status,handover,note,responded_at) VALUES (?,?,?,?,'accepted',1,'تسليم بسعر رمزي',datetime('now'))").run(l.id, buyerId, l.user_id, Number(l.price) || 0).lastInsertRowid;
+      // The agreement written here copies the listing's price, and it used to do that with
+      // `Number(l.price) || 0` - a write path that skipped the whole-piastre check its sibling at
+      // POST /offers applies. A listing priced by the old code can still hold a fraction, and copying it
+      // here would put a fractional agreement in the offers table. Refuse loudly instead: the seller
+      // edits the price and presses again. A visible refusal is better than a silently wrong agreement.
+      const soldPrice = Number(now.price) || 0;
+      if (!isWholePaisa(soldPrice)) throw Object.assign(new Error('listing price is not a whole number of piastres'), { code: 'PRICE_NOT_WHOLE' });
+      id = db.prepare("INSERT INTO offers(listing_id,buyer_id,seller_id,amount,status,handover,note,responded_at,sale_cycle) VALUES (?,?,?,?,'accepted',1,'تسليم بسعر رمزي',datetime('now'),?)")
+        .run(l.id, buyerId, now.user_id, soldPrice, cycle).lastInsertRowid;
     }
     const upd = db.prepare("UPDATE listings SET status='sold', sold_at=datetime('now') WHERE id=? AND status<>'sold'").run(l.id);
     if (upd.changes !== 1) throw Object.assign(new Error('listing changed under us'), { code: 'CONFLICT' });
+    // The sale row belongs here, in the same transaction as the status flip. This route is the button a
+    // seller actually presses, and it knows no price: the row is written with price_minor NULL and
+    // price_source 'unrecorded', so the dashboard counts the sale and reports the price as unknown instead
+    // of showing nothing. When the seller named a buyer, the row carries the handover offer's id, so a later
+    // confirmation can prove it is completing the same deal.
+    db.prepare(`INSERT INTO sales(listing_id, offer_id, seller_id, buyer_id, price_minor, price_source, confirmed_at, sale_cycle)
+      VALUES (?,?,?,?,NULL,'unrecorded',datetime('now'),?) ON CONFLICT(listing_id, sale_cycle) DO NOTHING`)
+      .run(l.id, id, now.user_id, buyerId || null, cycle);
+    saleId = db.prepare('SELECT id FROM sales WHERE listing_id=? AND sale_cycle=?').get(l.id, cycle).id;
     return id;
   });
   try {
     handoverId = sellWithHandover();
   } catch (e) {
     if (e.code === 'CONFLICT') return res.status(409).json({ error: 'listing changed, reload' });
+    if (e.code === 'STALE_CYCLE') return res.status(409).json({ error: 'listing changed, reload' });
+    if (e.code === 'PRICE_NOT_WHOLE') return res.status(400).json({ error: 'listing price is not a whole number of piastres', fields: ['price'] });
     throw e;
   }
   if (handoverId) notify(buyerId, 'deal', 'البائع سجّل تسليم الإعلان', `«${l.title}» — أكد الاستلام من صفحة العروض عشان الصفقة تتقفل.`, '/my/offers');
-  res.json({ ok: true, handover_offer_id: handoverId });
+  res.json({ ok: true, handover_offer_id: handoverId, sale_id: saleId, cycle });
 });
 
 app.post('/api/listings/:id/repost', auth, (req, res) => {
@@ -1655,8 +2013,47 @@ app.post('/api/listings/:id/repost', auth, (req, res) => {
   if (l.user_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
   // red-team: an owner could re-activate a listing the moderators hid or rejected, and sold/repost cycles farmed deals_completed
   if (!req.user.is_admin && ['hidden', 'rejected'].includes(l.status)) return res.status(403).json({ error: 'under moderation' });
-  db.prepare("UPDATE listings SET status='active', sold_at=NULL, created_at=datetime('now'), stale_notified=0 WHERE id=?").run(l.id);
-  res.json({ ok: true });
+  // Three states, not two. The field ABSENT means a caller that does not track cycles: it keeps the old
+  // status guards. The field present but null means "I am looking at an ad that has no cycle yet", which is
+  // what a page opened before the first sale sends - and that page must not be allowed to act after the ad
+  // has been sold and relisted underneath it. Any other value is the cycle the caller believes it sees.
+  const sentExpected = req.body ? Object.prototype.hasOwnProperty.call(req.body, 'expected_cycle') : false;
+  const expected = !sentExpected ? undefined
+    : (req.body.expected_cycle === null ? null : Number(req.body.expected_cycle));
+  let out;
+  try {
+    out = db.transaction(() => {
+    const now = db.prepare('SELECT * FROM listings WHERE id=?').get(l.id);
+    if (!now) throw Object.assign(new Error('gone'), { code: 'GONE' });
+    if (expected !== undefined && cycleOf(now) !== expected) throw Object.assign(new Error('stale cycle'), { code: 'STALE_CYCLE' });
+    if (now.status === 'sold') {
+      // A sold listing comes back as a NEW sale cycle: a different token, never the one the sold row carries.
+      const token = nextCycleToken(l.id);
+      const moved = db.prepare("UPDATE listings SET status='active', sold_at=NULL, created_at=datetime('now'), stale_notified=0, sale_cycle=? WHERE id=? AND status='sold'").run(token, l.id);
+      // A conditional UPDATE that matches nothing would report a new cycle while the row kept its old one, and
+      // the caller would act on a listing that never moved. Refuse instead of answering with a cycle nobody has.
+      if (moved.changes !== 1) throw Object.assign(new Error('repost matched no row'), { code: 'STALE_CYCLE' });
+      return { ok: true, cycle: token, new_cycle: true };
+    }
+    if (now.status !== 'active') {
+      // Any other status comes back as the same ad on the SAME token: restoring a hidden listing is not a new
+      // sale, and a rented listing that returns to the feed is not one either. Live negotiations stay live.
+      db.prepare("UPDATE listings SET status='active' WHERE id=? AND status<>'active'").run(l.id);
+      return { ok: true, cycle: cycleOf(now), new_cycle: false };
+    }
+    // Already active: this is the RENEW action, not a no-op. It refreshes the ad and clears the "old ad"
+    // reminder, which is what the stale sweep asks the owner to do, and it advances no cycle - a repeated
+    // press renews twice and still belongs to the same sale cycle.
+    db.prepare("UPDATE listings SET created_at=datetime('now'), stale_notified=0 WHERE id=?").run(l.id);
+    return { ok: true, renewed: true, cycle: cycleOf(now), new_cycle: false };
+    })();
+  } catch (e) {
+    // The two ways this write loses a race are answers, not crashes: the page is older than the listing.
+    if (e.code === 'STALE_CYCLE') return res.status(409).json({ error: 'listing changed, reload' });
+    if (e.code === 'GONE') return res.status(404).json({ error: 'not found' });
+    throw e;
+  }
+  res.json(out);
 });
 
 app.post('/api/listings/:id/feature', auth, (req, res) => {
@@ -1723,11 +2120,34 @@ app.get('/api/my/analytics', auth, (req, res) => {
   const views = my.reduce((s, l) => s + l.views, 0);
   const soldRows = my.filter(l => l.status === 'sold');
 
-  // revenue accounting: sold revenue + rental income from accepted rent requests
-  const soldRevenue = soldRows.reduce((s, l) => s + (l.price || 0), 0);
+  // Revenue is measured from sale rows, and from nothing else (migration 25, agreed spec). Not from a
+  // listing price: a 3,500 offer accepted on a 5,000 listing used to read as 5,000 here, which overstated
+  // every negotiated sale. Not from an accepted offer either: an agreement is not a sale, and an offer
+  // mutates. A sale row is written once, when the buyer confirms receipt.
+  //
+  // A sale with no recorded price is counted and reported as unknown, never valued at the asking price.
+  // That is why the sum and the count are separate queries: `SUM(price_minor)` skips the NULL rows, so the
+  // total is honest and `sold_unknown_price` is what stops the gap from being invisible.
+  const sales = db.prepare(`
+    SELECT COUNT(*) AS n,
+           COALESCE(SUM(price_minor), 0) AS minor,
+           COALESCE(SUM(CASE WHEN price_minor IS NULL THEN 1 ELSE 0 END), 0) AS unknown,
+           COALESCE(SUM(CASE WHEN price_minor IS NOT NULL THEN 1 ELSE 0 END), 0) AS priced
+      FROM sales WHERE seller_id = ?`).get(uid);
+  const soldRevenue = sales.minor / 100;
+  // The average is over the sales whose price is KNOWN. Dividing the total by every sale counted the
+  // unknown ones as zero: one sale at 3,500 plus one with no price read as an average of 1,750, when the
+  // honest answer is 3,500 and a note that one sale has no recorded price. With no priced sale at all the
+  // answer is null - "no average yet" - rather than 0, which reads as a real price of zero.
+  const soldAvg = sales.priced ? Math.round(sales.minor / sales.priced) / 100 : null;
+  // Summed in piastres. `total` is REAL pounds and the sum was rounded to whole pounds for the dashboard,
+  // so 18,711.58 EGP of rental income reported as 18,712 - a lie small enough that nobody ever subtracts it
+  // and wrong all the same. The twin column already exists and the trigger keeps it in step.
   const rental = db.prepare(`
-    SELECT COUNT(*) c, COALESCE(SUM(r.total),0) sum FROM rent_requests r
-    JOIN listings l ON l.id=r.listing_id WHERE l.user_id=? AND r.status='accepted'`).get(uid);
+    SELECT COUNT(*) c,
+           COALESCE(SUM(COALESCE(r.total_minor, CAST(ROUND(r.total * 100) AS INTEGER))),0) sum_minor
+      FROM rent_requests r
+      JOIN listings l ON l.id=r.listing_id WHERE l.user_id=? AND r.status='accepted'`).get(uid);
 
   // market price position per active sale listing: percentile vs same-category active listings + median
   const pricePosition = my.filter(l => l.status === 'active' && l.price > 0 && (l.listing_type || 'sale') === 'sale').map(l => {
@@ -1829,7 +2249,9 @@ app.get('/api/my/analytics', auth, (req, res) => {
 
   res.json({
     funnel: { views, chats, offers, sold: soldRows.length },
-    revenue: { sold_total: soldRevenue, sold_count: soldRows.length, sold_avg: soldRows.length ? Math.round(soldRevenue / soldRows.length) : 0, rental_total: Math.round(rental.sum), rental_count: rental.c },
+    revenue: { sold_total: soldRevenue, sold_count: sales.n, sold_priced_count: sales.priced, sold_unknown_price: sales.unknown, sold_avg: soldAvg,
+      // exact pounds for the existing client, and the integer the number actually comes from
+      rental_total: rental.sum_minor / 100, rental_total_minor: rental.sum_minor, rental_count: rental.c },
     price_position: pricePosition,
     activity,
     new_listings: newListings,
@@ -1918,8 +2340,18 @@ app.get('/api/conversations/:id/messages', auth, (req, res) => {
   const offers = db.prepare('SELECT * FROM offers WHERE listing_id=? AND (buyer_id=? OR seller_id=?) ORDER BY id DESC LIMIT 20').all(c.listing_id, c.buyer_id, c.seller_id);
   const l = db.prepare('SELECT * FROM listings WHERE id=?').get(c.listing_id);
   const otherId = c.buyer_id === req.user.id ? c.seller_id : c.buyer_id;
+  // Same rule as /api/my/offers: only a row on the listing's current tracked cycle can be acted on; everything
+  // else is history and renders read-only.
+  const liveCycle = cycleOf(l);
+  const offersWithState = offers.map((o) => ({
+    ...o,
+    // same split as /api/my/offers: respondable = current cycle (decline/withdraw still allowed),
+    // actionable = current cycle AND the ad is still active (accept/counter/confirm)
+    respondable: o.sale_cycle !== null && o.sale_cycle !== undefined && liveCycle !== null && Number(o.sale_cycle) === liveCycle,
+    actionable: !!l && l.status === 'active' && o.sale_cycle !== null && o.sale_cycle !== undefined && liveCycle !== null && Number(o.sale_cycle) === liveCycle,
+  }));
   res.json({
-    messages: msgs, offers,
+    messages: msgs, offers: offersWithState,
     listing: l ? listingCard(l, req.user.id) : null,
     other_party: sellerSummary(otherId),
     role: c.buyer_id === req.user.id ? 'buyer' : 'seller',
@@ -1958,15 +2390,28 @@ app.post('/api/conversations/:id/messages', auth, async (req, res) => {
   const c = getConvForUser(req.params.id, req.user.id);
   if (!c) return res.status(404).json({ error: 'not found' });
   let body = String(req.body?.body || '').trim();
+  let uploadedName = null;
   // image message: client sends {image: dataUrl}; we save it and store the /uploads path as the body
   if (!body && typeof req.body?.image === 'string') {
     if (!RL_OFF && !uploadRateOk(req.user.id)) return res.status(429).json({ error: 'rate limited', retry: '10 دقايق (رفع صور)' });
-    const clean = await sanitizeDataUrl(req.body.image);
-    const fname = clean ? saveDataUrlImage(clean, CHAT_MEDIA_DIR) : null;
+    if (overQuota(req.user.id, dataUrlBytes([req.body.image]))) return res.status(413).json(quotaBody(req.user.id));
+    let clean;
+    try { clean = await sanitizeDataUrl(req.body.image); }
+    catch (e) { if (isBusyError(e)) return queueFull(res); throw e; }
+    let fname = null;
+    try { fname = clean ? await saveDataUrlImage(clean, CHAT_MEDIA_DIR) : null; }
+    catch (e) { if (isBusyError(e)) return queueFull(res); throw e; }
     if (!fname) return res.status(400).json({ error: 'invalid image' });
     body = '/chat-media/' + fname;
+    uploadedName = fname;
   }
   if (!body) return res.status(400).json({ error: 'empty message' });
+  // a chat photo path can only be posted by the account that uploaded it: otherwise anyone who
+  // learns a filename could attach somebody else's photo to their own conversation
+  // a path this request just wrote is by definition the sender's own file; anything else has to be
+  if (body.startsWith('/chat-media/') && !(uploadedName && body === '/chat-media/' + uploadedName) && !ownsMedia(req.user.id, body)) {
+    return res.status(403).json({ error: 'not your file' });
+  }
   const recentMsgs = db.prepare("SELECT COUNT(*) c FROM messages WHERE sender_id=? AND created_at > datetime('now','-5 minutes')").get(req.user.id).c;
   if (!RL_OFF && recentMsgs >= 30) return res.status(429).json({ error: 'rate limited', retry: '5 دقايق' });
   if (isBlocked(c.buyer_id, c.seller_id)) return res.status(403).json({ error: 'blocked' });
@@ -1979,7 +2424,23 @@ app.post('/api/conversations/:id/messages', auth, async (req, res) => {
     db.prepare("UPDATE conversations SET last_message_at=datetime('now') WHERE id=?").run(c.id);
     return id;
   });
-  const mid = tx();
+  let mid;
+  try {
+    mid = tx();
+    // one write, with the ids that only exist now: the cleanup job finds a chat file's conversation
+    // from this row instead of scanning messages.body on every sweep. It runs for every chat path,
+    // not only the one this request uploaded: the mobile client uploads first (?kind=chat) and then
+    // sends the path, and that row used to stay without its message forever.
+    if (body.startsWith('/chat-media/')) {
+      const chatName = body.slice('/chat-media/'.length);
+      recordMedia({ userId: req.user.id, kind: 'chat', key: body, bytes: fileBytes(CHAT_MEDIA_DIR, chatName), checksum: fileChecksum(CHAT_MEDIA_DIR, chatName), messageId: Number(mid), conversationId: c.id });
+    }
+  } catch (e) {
+    // the file is already on disk. If the message could not be written, the row still has to exist,
+    // or the file becomes exactly the unrecorded file this inventory was built to prevent.
+    if (uploadedName) recordMedia({ userId: req.user.id, kind: 'chat', key: body, bytes: fileBytes(CHAT_MEDIA_DIR, uploadedName), checksum: fileChecksum(CHAT_MEDIA_DIR, uploadedName) });
+    throw e;
+  }
   const other = c.buyer_id === req.user.id ? c.seller_id : c.buyer_id;
   const notifBody = body.startsWith('/chat-media/') ? '📷 صورة' : body.slice(0, 120);
   notify(other, 'message', `رسالة جديدة من ${req.user.name}`, notifBody, `/chat/${c.id}`);
@@ -2004,24 +2465,55 @@ app.post('/api/listings/:id/offers', auth, (req, res) => {
   if (l.listing_type === 'rent') return res.status(400).json({ error: 'rentals use rent requests with a proposed rate' });
   const amount = Number(req.body?.amount);
   if (!Number.isFinite(amount) || amount <= 0 || amount > 1e9) return res.status(400).json({ error: 'invalid amount' });
-  const pending = db.prepare("SELECT 1 FROM offers WHERE listing_id=? AND buyer_id=? AND status='pending'").get(l.id, req.user.id);
-  if (pending) return res.status(409).json({ error: 'you already have a pending offer' });
-  // ensure a conversation exists so the offer appears in the chat thread
-  db.prepare('INSERT OR IGNORE INTO conversations(listing_id,buyer_id,seller_id) VALUES (?,?,?)').run(l.id, req.user.id, l.user_id);
-  const id = db.prepare('INSERT INTO offers(listing_id,buyer_id,seller_id,amount,note) VALUES (?,?,?,?,?)')
-    .run(l.id, req.user.id, l.user_id, amount, String(req.body?.note || '').slice(0, 300)).lastInsertRowid;
-  notify(l.user_id, 'offer', `عرض جديد على «${l.title}»`, `${req.user.name} عرض ${amount.toLocaleString('ar-EG')} ج.م`, '/my/offers');
+  // Same rule as the counter and the listing price: an offer is a money value, and a fraction of a piastre
+  // cannot be stored, so 250.004 is refused here instead of being written to the pound column and rounded
+  // into the paisa column by a trigger.
+  if (!isWholePaisa(amount)) return res.status(400).json({ error: 'invalid amount', fields: ['amount'] });
+  // Both live states block a new offer: `pending` is the buyer's own offer waiting on the seller, and
+  // `counter_pending` is the seller's counter waiting on the buyer. Either way the buyer has a move to make
+  // on the row they already have, and a second offer would leave two live proposals on one listing.
+  // A fresh offer starts a tracked cycle on an untracked listing, so a negotiation can begin before any repost.
+  let id;
+  try {
+    id = db.transaction(() => {
+      const cycle = mintCycle(l.id);
+      // Only a live offer in the CURRENT cycle blocks. An untracked legacy row is read-only history and must not
+      // trap this buyer forever - they cannot clear it themselves.
+      const pending = db.prepare("SELECT 1 FROM offers WHERE listing_id=? AND buyer_id=? AND status IN ('pending','counter_pending') AND sale_cycle = ?")
+        .get(l.id, req.user.id, cycle);
+      if (pending) throw Object.assign(new Error('pending offer'), { code: 'PENDING' });
+      // ensure a conversation exists so the offer appears in the chat thread
+      db.prepare('INSERT OR IGNORE INTO conversations(listing_id,buyer_id,seller_id) VALUES (?,?,?)').run(l.id, req.user.id, l.user_id);
+      return db.prepare('INSERT INTO offers(listing_id,buyer_id,seller_id,amount,note,sale_cycle) VALUES (?,?,?,?,?,?)')
+        .run(l.id, req.user.id, l.user_id, amount, String(req.body?.note || '').slice(0, 300), cycle).lastInsertRowid;
+    })();
+  } catch (e) {
+    if (e.code === 'PENDING') return res.status(409).json({ error: 'you already have a pending offer' });
+    throw e;
+  }
+  notify(l.user_id, 'offer', `عرض جديد على «${l.title}»`, `${req.user.name} عرض ${egp(amount)}`, '/my/offers');
   res.status(201).json({ id });
 });
 
 app.get('/api/my/offers', auth, (req, res) => {
   const rows = db.prepare(`
-    SELECT o.*, l.title AS listing_title, l.price AS listing_price, l.status AS listing_status
+    SELECT o.*, l.title AS listing_title, l.price AS listing_price, l.status AS listing_status,
+           l.sale_cycle AS listing_cycle
     FROM offers o JOIN listings l ON l.id=o.listing_id
     WHERE o.buyer_id=? OR o.seller_id=? ORDER BY o.id DESC`).all(req.user.id, req.user.id);
   res.json({
     offers: rows.map(o => ({
       ...o,
+      // Two questions, two flags. `respondable`: the row belongs to the listing's current tracked cycle, so the
+      // parties can still close it out (decline / withdraw) - that stays true even after the ad is sold, because
+      // leaving a live negotiation with no way to end it is worse than the ad closing. `actionable`: the row can
+      // still MOVE the deal (accept, counter, confirm), which needs the ad to be active as well. A direct
+      // mark-sold on a listing with a pending offer shares the offer's cycle, so the cycle alone would leave an
+      // accept button on a sold ad. Everything outside both flags is history (docs/gaps.md item 12).
+      respondable: o.sale_cycle !== null && o.sale_cycle !== undefined && o.listing_cycle !== null
+        && o.listing_cycle !== undefined && Number(o.sale_cycle) === Number(o.listing_cycle),
+      actionable: o.listing_status === 'active' && o.sale_cycle !== null && o.sale_cycle !== undefined
+        && o.listing_cycle !== null && o.listing_cycle !== undefined && Number(o.sale_cycle) === Number(o.listing_cycle),
       role: o.buyer_id === req.user.id ? 'buyer' : 'seller',
       other_party: sellerSummary(o.buyer_id === req.user.id ? o.seller_id : o.buyer_id),
     }))
@@ -2032,47 +2524,110 @@ app.post('/api/offers/:id/respond', auth, (req, res) => {
   const o = db.prepare('SELECT * FROM offers WHERE id=?').get(req.params.id);
   if (!o) return res.status(404).json({ error: 'not found' });
   const action = req.body?.action;
-  if (o.status !== 'pending') return res.status(400).json({ error: 'offer already answered' });
+  // A row that cannot be tied to the listing's current cycle is history: it stays visible, and nobody acts on it.
+  // Untracked legacy rows cannot even be withdrawn or declined, because who proposed them is not stored either.
+  const liveListing = db.prepare('SELECT id, status, sale_cycle FROM listings WHERE id=?').get(o.listing_id);
+  if (o.sale_cycle === null || o.sale_cycle === undefined || !liveListing
+      || liveListing.sale_cycle === null || Number(o.sale_cycle) !== Number(liveListing.sale_cycle)) {
+    return res.status(409).json({ error: 'legacy offer - read-only' });
+  }
+  // `offers` records the parties, not the direction: buyer_id and seller_id say who is who, never who
+  // proposed. So the direction comes from the status. `pending` is a proposal by the buyer, waiting on the
+  // seller; `counter_pending` is a proposal by the seller, waiting on the buyer. Every branch below reads
+  // the status instead of assuming the seller is the one deciding, which is what made a seller's own
+  // counter unanswerable by the buyer and answerable by the seller who wrote it.
+  if (o.status !== 'pending' && o.status !== 'counter_pending') return res.status(400).json({ error: 'offer already answered' });
+  const proposerId = o.status === 'pending' ? o.buyer_id : o.seller_id;
+  const responderId = o.status === 'pending' ? o.seller_id : o.buyer_id;
+  if (req.user.id !== proposerId && req.user.id !== responderId) return res.status(403).json({ error: 'forbidden' });
 
   if (action === 'withdraw') {
-    if (o.buyer_id !== req.user.id) return res.status(403).json({ error: 'forbidden' });
+    // only the side that proposed the row can take it back
+    if (req.user.id !== proposerId) return res.status(403).json({ error: 'forbidden' });
     db.prepare("UPDATE offers SET status='withdrawn', responded_at=datetime('now') WHERE id=?").run(o.id);
     notify(o.seller_id, 'offer', 'عرض اتسحب', `${req.user.name} سحب عرضه على الإعلان`, '/my/offers');
     return res.json({ ok: true, status: 'withdrawn' });
   }
-  // seller actions
-  if (o.seller_id !== req.user.id) return res.status(403).json({ error: 'forbidden' });
+  // accept, decline and counter belong to the side being asked, whichever side that is
+  if (req.user.id !== responderId) return res.status(403).json({ error: 'forbidden' });
   const offerListing = db.prepare('SELECT title FROM listings WHERE id=?').get(o.listing_id);
   if (action === 'accept') {
     const ls = db.prepare('SELECT status FROM listings WHERE id=?').get(o.listing_id);
     if (!ls || ls.status !== 'active') return res.status(409).json({ error: 'listing not active' });
+    let closedByThisAccept = [];
     const tx = db.transaction(() => {
+      // Re-read the listing inside the write: it must still be active on the same cycle as the offer.
+      const fresh = db.prepare('SELECT status, sale_cycle FROM listings WHERE id=?').get(o.listing_id);
+      if (!fresh || fresh.status !== 'active' || Number(fresh.sale_cycle) !== Number(o.sale_cycle)) {
+        throw Object.assign(new Error('listing moved'), { code: 'MOVED' });
+      }
       db.prepare("UPDATE offers SET status='accepted', responded_at=datetime('now') WHERE id=?").run(o.id);
-      db.prepare("UPDATE offers SET status='declined', responded_at=datetime('now') WHERE listing_id=? AND status='pending' AND id!=?").run(o.listing_id, o.id);
+      // the other people who offered on this ad are closed out in the same write: one ad, one deal - and only
+      // the offers of this cycle, so an older cycle's rows are left exactly as they are
+      closedByThisAccept = db.prepare("SELECT id, buyer_id FROM offers WHERE listing_id=? AND sale_cycle=? AND status IN ('pending','counter_pending') AND id!=?").all(o.listing_id, o.sale_cycle, o.id);
+      db.prepare("UPDATE offers SET status='declined', responded_at=datetime('now') WHERE listing_id=? AND sale_cycle=? AND status IN ('pending','counter_pending') AND id!=?").run(o.listing_id, o.sale_cycle, o.id);
       db.prepare("UPDATE listings SET status='sold', sold_at=datetime('now') WHERE id=?").run(o.listing_id);
       // P1: accepting an offer closes the listing but no longer moves deals_completed. The counter
       // moves once, when the buyer confirms receipt (/api/offers/:id/confirm).
     });
-    tx();
-    notify(o.buyer_id, 'deal', `عرضك اتقبل! 🎉`, `اتفقت على «${offerListing?.title}» بـ ${(o.counter_amount ?? o.amount).toLocaleString('ar-EG')} ج.م — اتقابلوا في مكان عام`, `/listing/${o.listing_id}`);
-    return res.json({ ok: true, status: 'accepted', deal_price: o.counter_amount ?? o.amount });
+    try { tx(); } catch (e) {
+      if (e.code === 'MOVED') return res.status(409).json({ error: 'listing not active' });
+      throw e;
+    }
+    notify(proposerId, 'deal', `عرضك اتقبل! 🎉`, `اتفقت على «${offerListing?.title}» بـ ${egp(o.counter_amount ?? o.amount)} — اتقابلوا في مكان عام`, `/listing/${o.listing_id}`);
+    // a person whose offer was closed because someone else's was accepted hears why, not silence
+    for (const other of closedByThisAccept) {
+      notify(other.buyer_id, 'offer', 'الإعلان خلص', `«${offerListing?.title}» اتفق عليه البائع مع حد تاني، فعرضك اتقفل — شوف إعلانات تانية`, '/my/offers');
+    }
+    return res.json({ ok: true, status: 'accepted', deal_price: o.counter_amount ?? o.amount, closed_others: closedByThisAccept.length });
   }
   if (action === 'decline') {
     db.prepare("UPDATE offers SET status='declined', responded_at=datetime('now') WHERE id=?").run(o.id);
-    notify(o.buyer_id, 'offer', 'عرضك اترفض', `البائع رفض عرضك على «${offerListing?.title}»`, `/listing/${o.listing_id}`);
+    notify(proposerId, 'offer', 'عرضك اترفض', `العرض على «${offerListing?.title}» اترفض`, `/listing/${o.listing_id}`);
     return res.json({ ok: true, status: 'declined' });
   }
   if (action === 'counter') {
+    // A counter moves the deal, so it needs a live ad - the same rule accept applies. Decline and withdraw do
+    // not: closing a negotiation on an ad that just sold is exactly what those two are for.
+    const ls = db.prepare('SELECT status FROM listings WHERE id=?').get(o.listing_id);
+    if (!ls || ls.status !== 'active') return res.status(409).json({ error: 'listing not active' });
     const counter = Number(req.body?.counter_amount);
     if (!Number.isFinite(counter) || counter <= 0 || counter > 1e9) return res.status(400).json({ error: 'invalid counter' });
+    // Two rules this route never had, both about the money column rather than the screen. A counter is an
+    // amount, so it has to be whole piastres: 250.004 was accepted and stored 250.004 in the pound column
+    // while counter_amount_minor held 25,000 - two different numbers for one agreement. And a counter is a
+    // raise on the offer the seller just received, so a number at or below it is a mistake rather than a
+    // negotiation, and the buyer would be notified of a counter that lowers their own offer.
+    if (!isWholePaisa(counter)) return res.status(400).json({ error: 'invalid counter', fields: ['counter_amount'] });
+    // The direction flips with the status. A seller answering a buyer's offer must raise it; a buyer
+    // answering the seller's counter must come in under it. One rule per direction, and the row being
+    // answered is the reference in both cases.
+    if (o.status === 'pending' && counter <= Number(o.amount)) return res.status(400).json({ error: 'counter must exceed the offer', offer: o.amount });
+    if (o.status === 'counter_pending' && counter >= Number(o.amount)) return res.status(400).json({ error: 'counter must be below the asking price', offer: o.amount });
+    // The id comes from the insert itself. It used to be read back as "the newest offer on this listing",
+    // which is a different question: another offer landing on the same listing between the insert and the
+    // read would have been named as the counter, and the seller would be handed someone else's row. In this
+    // process the two statements cannot interleave (one Node thread, synchronous better-sqlite3), so the
+    // wrong answer was unreachable - but a value read from the table instead of from the thing just written
+    // is the same shape as a count that counts writes, and it stops being unreachable the day the insert
+    // moves behind an await or the app runs two processes.
+    let newId = null;
     const tx = db.transaction(() => {
       db.prepare("UPDATE offers SET status='countered', counter_amount=?, responded_at=datetime('now') WHERE id=?").run(counter, o.id);
-      db.prepare('INSERT INTO offers(listing_id,buyer_id,seller_id,amount,note) VALUES (?,?,?,?,?)')
-        .run(o.listing_id, o.buyer_id, o.seller_id, counter, 'عرض مضاد من البائع');
+      // The new row's status says who proposed it and therefore who decides next: the seller's counter is
+      // `counter_pending` (the buyer decides), the buyer's counter back is `pending` (the seller decides).
+      // The note stays on the seller's counter because migration 27 uses it, with the counter_amount it
+      // matches, to relabel the rows this shape wrote before the status existed.
+      const bySeller = o.status === 'pending';
+      // A counter inherits the cycle of the offer it answers: it is the same negotiation.
+      newId = db.prepare('INSERT INTO offers(listing_id,buyer_id,seller_id,amount,note,status,sale_cycle) VALUES (?,?,?,?,?,?,?)')
+        .run(o.listing_id, o.buyer_id, o.seller_id, counter, bySeller ? 'عرض مضاد من البائع' : '', bySeller ? 'counter_pending' : 'pending', o.sale_cycle).lastInsertRowid;
     });
     tx();
-    const newId = db.prepare('SELECT id FROM offers WHERE listing_id=? ORDER BY id DESC LIMIT 1').get(o.listing_id).id;
-    notify(o.buyer_id, 'offer', 'البائع فاصل 🔄', `عرض مضاد على «${offerListing?.title}»: ${counter.toLocaleString('ar-EG')} ج.م`, '/my/offers');
+    // The notification says what the person can do, not only what happened: a counter they cannot answer
+    // is the state this change exists to end.
+    if (o.status === 'pending') notify(o.buyer_id, 'offer', 'البائع فاصل 🔄', `عرض مضاد على «${offerListing?.title}»: ${egp(counter)} — افتح عروضك وقرر`, '/my/offers');
+    else notify(o.seller_id, 'offer', 'عرض مضاد من المشتري 🔄', `«${offerListing?.title}»: ${egp(counter)} — افتح عروضك وقرر`, '/my/offers');
     return res.json({ ok: true, status: 'countered', new_offer_id: newId });
   }
   res.status(400).json({ error: 'unknown action' });
@@ -2083,13 +2638,63 @@ app.post('/api/offers/:id/confirm', auth, (req, res) => {
   const o = db.prepare('SELECT * FROM offers WHERE id=?').get(req.params.id);
   if (!o) return res.status(404).json({ error: 'not found' });
   if (o.buyer_id !== req.user.id) return res.status(403).json({ error: 'only the buyer confirms receipt' });
-  if (o.status !== 'accepted') return res.status(409).json({ error: 'offer is not an accepted deal' });
-  if (o.buyer_confirmed_at) return res.status(409).json({ error: 'already confirmed' });
+  // The state checks happen ONCE, inside the write transaction below, against rows read there. Checking them
+  // here as well would mean two answers to one question, and the one that matters is the one taken under the
+  // same lock as the writes it guards: a second confirmation arriving between the read and the write must be
+  // refused by the transaction, not by a check that already passed.
+  // The sale row is written HERE, in the same transaction as the counter, so the two are both or neither.
+  // The price is copied from the offer rather than referenced: an offer mutates (it can be countered or
+  // withdrawn) and a sale is a record of what happened, so reading it later would let the past change.
+  // A row with no price is possible and honest - price_minor NULL with price_source 'unrecorded' - and the
+  // schema refuses any other combination.
+  const priceMinor = Number.isInteger(o.amount_minor) ? o.amount_minor : (Number.isFinite(o.amount) ? Math.round(o.amount * 100) : null);
   const tx = db.transaction(() => {
+    const fresh = db.prepare('SELECT status, sale_cycle, buyer_confirmed_at FROM offers WHERE id=?').get(o.id);
+    const live = db.prepare('SELECT status, sale_cycle FROM listings WHERE id=?').get(o.listing_id);
+    // Same rule as respond: an untracked or older-cycle offer cannot complete anything.
+    if (!fresh || fresh.sale_cycle === null || fresh.sale_cycle === undefined || !live
+        || live.sale_cycle === null || Number(fresh.sale_cycle) !== Number(live.sale_cycle)) {
+      throw Object.assign(new Error('legacy offer'), { code: 'LEGACY' });
+    }
+    if (fresh.status !== 'accepted') throw Object.assign(new Error('not accepted'), { code: 'NOT_ACCEPTED' });
+    // A retry finds this set and stops before any counter moves: the sale row and both deal counters are
+    // written below, in this same transaction, so refusing here leaves them exactly as the first run left them.
+    if (fresh.buyer_confirmed_at) throw Object.assign(new Error('already confirmed'), { code: 'ALREADY' });
     db.prepare("UPDATE offers SET buyer_confirmed_at=datetime('now') WHERE id=?").run(o.id);
     db.prepare('UPDATE users SET deals_completed=deals_completed+1 WHERE id IN (?,?)').run(o.seller_id, o.buyer_id);
+    // The confirmation is where the price becomes known, so it is where an unrecorded row gets its price -
+    // and only there. `DO NOTHING` left the row `/sold` wrote (price_minor NULL, 'unrecorded') exactly as it
+    // was, so the ordinary path - seller names the buyer, buyer confirms - produced a sale the product could
+    // never price: the agreed amount sat in `offers` and the seller's revenue read 0 for it, forever, because
+    // nothing in the application ever updates a sales row. The WHERE makes this idempotent and makes it
+    // unable to overwrite a price that was already accepted: it fills an unrecorded row exactly once.
+    // Re-read the listing inside the transaction: the confirmation must belong to the cycle the listing is on.
+    const still = db.prepare('SELECT sale_cycle FROM listings WHERE id=?').get(o.listing_id);
+    if (!still || Number(still.sale_cycle) !== Number(o.sale_cycle)) throw Object.assign(new Error('stale cycle'), { code: 'MOVED' });
+    // Takeover is allowed only when the placeholder names THIS offer - the stored handover link. An unlinked
+    // placeholder (a seller's own sale with no buyer named) is never taken: a different transaction would be
+    // overwriting the first sale, which is the defect this change exists to end.
+    db.prepare(`INSERT INTO sales(listing_id, offer_id, seller_id, buyer_id, price_minor, price_source, confirmed_at, sale_cycle)
+      VALUES (?,?,?,?,?,?,datetime('now'),?)
+      ON CONFLICT(listing_id, sale_cycle) DO UPDATE SET
+        buyer_id=excluded.buyer_id, price_minor=excluded.price_minor,
+        price_source=excluded.price_source, confirmed_at=excluded.confirmed_at
+      WHERE sales.price_source='unrecorded' AND sales.offer_id IS NOT NULL AND sales.offer_id = excluded.offer_id`)
+      .run(o.listing_id, o.id, o.seller_id, o.buyer_id, priceMinor, priceMinor === null ? 'unrecorded' : 'accepted_offer', o.sale_cycle);
+    // The upsert above can legitimately write nothing (its WHERE refuses a row that is not this offer's).
+    // A confirmation that reports success while the sale row says something else would be a silent no-op,
+    // so read the row back and refuse loudly instead. Throwing rolls the counters above back with it.
+    const wrote = db.prepare('SELECT offer_id FROM sales WHERE listing_id=? AND sale_cycle=?').get(o.listing_id, o.sale_cycle);
+    if (!wrote || Number(wrote.offer_id) !== Number(o.id)) throw Object.assign(new Error('sale already recorded'), { code: 'NOT_OURS' });
   });
-  tx();
+  try { tx(); } catch (e) {
+    if (e.code === 'MOVED') return res.status(409).json({ error: 'listing changed, reload' });
+    if (e.code === 'NOT_OURS') return res.status(409).json({ error: 'this sale is already recorded' });
+    if (e.code === 'LEGACY') return res.status(409).json({ error: 'legacy offer - read-only' });
+    if (e.code === 'NOT_ACCEPTED') return res.status(409).json({ error: 'offer is not an accepted deal' });
+    if (e.code === 'ALREADY') return res.status(409).json({ error: 'already confirmed' });
+    throw e;
+  }
   const l = db.prepare('SELECT title FROM listings WHERE id=?').get(o.listing_id);
   notify(o.seller_id, 'deal', 'المشتري أكد الاستلام ✅', `«${l?.title || ''}» اتقفلت، والصفقة اتضافت لعدّاد الطرفين.`, '/listing/' + o.listing_id);
   res.json({ ok: true, confirmed: true });
@@ -2134,13 +2739,14 @@ app.post('/api/reports', auth, (req, res) => {
   if (!listing_id && !reported_user_id) return res.status(400).json({ error: 'target required' });
   // a listing the owner deleted is not reportable: nobody can open it, so a case about it only
   // fills the moderation queue with something that cannot be acted on
-  if ((listing_id && !db.prepare('SELECT 1 FROM listings WHERE id=? AND deleted_at IS NULL').get(Number(listing_id))) || (reported_user_id && !db.prepare('SELECT 1 FROM users WHERE id=?').get(Number(reported_user_id))))
+  const about = listing_id ? db.prepare('SELECT id, title FROM listings WHERE id=? AND deleted_at IS NULL').get(Number(listing_id)) : null;
+  if ((listing_id && !about) || (reported_user_id && !db.prepare('SELECT 1 FROM users WHERE id=?').get(Number(reported_user_id))))
     return res.status(404).json({ error: 'target not found' });
   if (reported_user_id && Number(reported_user_id) === req.user.id) return res.status(400).json({ error: 'cannot report yourself' });
   if (db.prepare("SELECT 1 FROM reports WHERE reporter_id=? AND IFNULL(listing_id,0)=? AND IFNULL(reported_user_id,0)=? AND reason=? AND status='open'").get(req.user.id, Number(listing_id) || 0, Number(reported_user_id) || 0, String(reason).slice(0, 100)))
     return res.status(409).json({ error: 'already reported' });
-  const id = db.prepare('INSERT INTO reports(reporter_id,listing_id,reported_user_id,reason,details) VALUES (?,?,?,?,?)')
-    .run(req.user.id, listing_id || null, reported_user_id || null, String(reason).slice(0, 100), String(details || '').slice(0, 1000)).lastInsertRowid;
+  const id = db.prepare('INSERT INTO reports(reporter_id,listing_id,reported_user_id,listing_title,reason,details) VALUES (?,?,?,?,?,?)')
+    .run(req.user.id, listing_id || null, reported_user_id || null, about ? String(about.title).slice(0, 200) : null, String(reason).slice(0, 100), String(details || '').slice(0, 1000)).lastInsertRowid;
   // auto-hide: 3 open reports from 3 different accounts (each at least 24h old, none of them the seller). Seller is told, admin can restore.
   if (listing_id) {
     const L = db.prepare('SELECT id, user_id, title, status FROM listings WHERE id=?').get(Number(listing_id));
@@ -2185,16 +2791,35 @@ app.post('/api/my/notifications/read', auth, (req, res) => {
 });
 
 // ---------- wanted posts (اطلبها — reverse marketplace) ----------
-app.get('/api/wanted', (req, res) => {
+app.get('/api/wanted', maybeAuth, (req, res) => {
   const { q, category } = req.query;
   const where = ["w.status='open'"];
   const params = [];
-  if (q) { where.push('(w.title LIKE ? OR w.description LIKE ?)'); params.push(`%${q}%`, `%${q}%`); }
+  // % and _ are LIKE wildcards. Unescaped they matched everything: «%» returned every post and «_»
+  // did the same. The main search closed this when it moved off LIKE; this table still matched with
+  // them, so it is closed here too, with the same escape the suggest path already uses.
+  if (q) {
+    const pat = `%${String(q).replace(/[%_\\]/g, (m) => '\\' + m)}%`;
+    where.push("(w.title LIKE ? ESCAPE '\\' OR w.description LIKE ? ESCAPE '\\')");
+    params.push(pat, pat);
+  }
   if (category) { where.push('w.category_id=?'); params.push(Number(category)); }
   const rows = db.prepare(`
     SELECT w.*, c.name_ar AS category_name, c.icon AS category_icon, u.name AS user_name
     FROM wanted_posts w JOIN categories c ON c.id=w.category_id JOIN users u ON u.id=w.user_id
     WHERE ${where.join(' AND ')} ORDER BY w.id DESC LIMIT 100`).all(...params);
+  // Which of my ads already answered which request, so the app can show «عرضت إعلانك ✓» instead of a button that
+  // would be refused. Visitors get the same rows without the field.
+  if (req.user && rows.length) {
+    const mine = db.prepare(`SELECT wanted_id, listing_id FROM wanted_offers WHERE user_id=? AND wanted_id IN (${rows.map(() => '?').join(',')})`)
+      .all(req.user.id, ...rows.map((r) => r.id));
+    const byPost = new Map();
+    for (const o of mine) {
+      if (!byPost.has(o.wanted_id)) byPost.set(o.wanted_id, []);
+      byPost.get(o.wanted_id).push(o.listing_id);
+    }
+    for (const r of rows) r.my_offer_listing_ids = byPost.get(r.id) || [];
+  }
   res.json({ posts: rows });
 });
 
@@ -2202,6 +2827,14 @@ app.post('/api/wanted', auth, (req, res) => {
   const { title, category_id, max_budget, governorate, description } = req.body || {};
   if (!title || String(title).trim().length < 3 || String(title).trim().length > 120) return res.status(400).json({ error: 'title must be 3-120 characters' });
   if (!category_id || !db.prepare('SELECT 1 FROM categories WHERE id=?').get(Number(category_id))) return res.status(400).json({ error: 'category required' });
+  // The budget was written straight from the body with `Number(max_budget) || 0`: no range check, no
+  // piastre check, and a fraction of a piastre landed in the pounds column while the trigger rounded its
+  // twin. A budget is a money value and takes the same rule as a price.
+  if (max_budget !== undefined && max_budget !== null && max_budget !== '') {
+    const budget = Number(max_budget);
+    if (!Number.isFinite(budget) || budget < 0 || budget > 1e9) return res.status(400).json({ error: 'invalid budget', fields: ['max_budget'] });
+    if (!isWholePaisa(budget)) return res.status(400).json({ error: 'invalid budget', fields: ['max_budget'] });
+  }
   const id = db.prepare('INSERT INTO wanted_posts(user_id,title,category_id,max_budget,governorate,description) VALUES (?,?,?,?,?,?)')
     .run(req.user.id, String(title).trim(), Number(category_id), Number(max_budget) || 0, governorate || '', String(description || '').slice(0, 1000)).lastInsertRowid;
   res.status(201).json({ id });
@@ -2235,10 +2868,17 @@ app.post('/api/wanted/:id/offer', auth, (req, res) => {
   if (!listing) return res.status(404).json({ error: 'listing not found' });
   if (listing.user_id !== req.user.id) return res.status(403).json({ error: 'not your listing' });
   if (listing.status !== 'active') return res.status(400).json({ error: 'listing not active' });
+  // One ad answers one request once. The row is written before the notification, so a repeat never reaches the
+  // person who asked: a second offer of the same ad carries nothing new, and its only effect was another buzz.
+  const already = db.prepare('SELECT id FROM wanted_offers WHERE wanted_id=? AND listing_id=?').get(w.id, listing.id);
+  if (already) return res.status(409).json({ error: 'already offered' });
+  db.prepare('INSERT INTO wanted_offers(wanted_id, listing_id, user_id) VALUES (?,?,?)').run(w.id, listing.id, req.user.id);
   if (w.max_budget > 0 && listing.price > w.max_budget) {
-    notify(w.user_id, 'wanted', 'عرض على طلبك — فوق الميزانية', `${req.user.name} عرض «${listing.title}» (${listing.price.toLocaleString('ar-EG')} ج.م) على طلبك «${w.title}»`, `/listing/${listing.id}`);
+    const n1 = listingNotice(listing, 'عرض على طلبك — فوق الميزانية', `${req.user.name} عرض «${listing.title}» (${egp(listing.price)}) على طلبك «${w.title}»`);
+    notify(w.user_id, 'wanted', n1.title, n1.body, `/listing/${listing.id}`);
   } else {
-    notify(w.user_id, 'wanted', 'حد عرض عليك حاجة طلبتها 🎯', `«${listing.title}» بـ ${listing.price.toLocaleString('ar-EG')} ج.م من ${req.user.name}`, `/listing/${listing.id}`);
+    const n2 = listingNotice(listing, 'حد عرض عليك حاجة طلبتها 🎯', `«${listing.title}» بـ ${egp(listing.price)} من ${req.user.name}`);
+    notify(w.user_id, 'wanted', n2.title, n2.body, `/listing/${listing.id}`);
   }
   res.json({ ok: true });
 });
@@ -2325,11 +2965,22 @@ app.get('/api/admin/stats', auth, adminOnly, (req, res) => {
     listings_sold: one("SELECT COUNT(*) c FROM listings WHERE status='sold'"),
     reports_open: one("SELECT COUNT(*) c FROM reports WHERE status='open'"),
     flagged_open: one('SELECT COUNT(*) c FROM messages WHERE flagged=1'),
-    offers_pending: one("SELECT COUNT(*) c FROM offers WHERE status='pending'"),
+    // Two different questions, two numbers: the offers a moderator could act on are the ones in their listing's
+    // current cycle; untracked legacy rows are visible history and cannot be transacted by anyone.
+    offers_pending: one(`SELECT COUNT(*) c FROM offers o JOIN listings l ON l.id=o.listing_id
+      WHERE o.status IN ('pending','counter_pending') AND l.status='active'
+        AND o.sale_cycle IS NOT NULL AND o.sale_cycle = l.sale_cycle`),
+    offers_legacy_readonly: one(`SELECT COUNT(*) c FROM offers o JOIN listings l ON l.id=o.listing_id
+      WHERE o.status IN ('pending','counter_pending') AND (o.sale_cycle IS NULL OR l.sale_cycle IS NULL OR o.sale_cycle <> l.sale_cycle)`),
     messages: one('SELECT COUNT(*) c FROM messages'),
     users_7d: one("SELECT COUNT(*) c FROM users WHERE created_at >= datetime('now','-7 days')"),
     listings_7d: one("SELECT COUNT(*) c FROM listings WHERE created_at >= datetime('now','-7 days')"),
+    // Two different questions, two numbers. A hidden or rejected listing is off the feed but still
+    // waiting on a person; a deleted one is gone and nobody is coming back to it. Adding them together
+    // made the moderation queue look longer than it is.
     listings_hidden: one("SELECT COUNT(*) c FROM listings WHERE status IN ('hidden','rejected')"),
+    listings_deleted: one("SELECT COUNT(*) c FROM listings WHERE status='deleted'"),
+    listings_off_feed: one("SELECT COUNT(*) c FROM listings WHERE status IN ('hidden','rejected','deleted')"),
     verified_users: one('SELECT COUNT(*) c FROM users WHERE verified=1'),
     by_category: db.prepare("SELECT c.name_ar, c.slug, COUNT(l.id) n FROM categories c LEFT JOIN listings l ON l.category_id=c.id AND l.status='active' GROUP BY c.id ORDER BY n DESC").all(),
     latest_listings: db.prepare('SELECT * FROM listings ORDER BY id DESC LIMIT 8').all().map(l => listingCard(l)),
@@ -2338,7 +2989,7 @@ app.get('/api/admin/stats', auth, adminOnly, (req, res) => {
 
 app.get('/api/admin/reports', auth, adminOnly, (req, res) => {
   const rows = db.prepare(`
-    SELECT r.*, u.name AS reporter_name, l.title AS listing_title, ru.name AS reported_user_name,
+    SELECT r.*, u.name AS reporter_name, COALESCE(l.title, r.listing_title) AS listing_title, ru.name AS reported_user_name,
       (SELECT COUNT(*) FROM reports r2 WHERE r2.status='open' AND ((r.listing_id IS NOT NULL AND r2.listing_id=r.listing_id) OR (r.listing_id IS NULL AND r2.reported_user_id=r.reported_user_id))) AS open_count
     FROM reports r
     JOIN users u ON u.id=r.reporter_id
@@ -2400,9 +3051,15 @@ app.get('/api/admin/listings', auth, adminOnly, (req, res) => {
 app.post('/api/admin/listings/:id/status', auth, adminOnly, (req, res) => {
   const s = req.body?.status;
   if (!['active', 'hidden', 'rejected', 'sold'].includes(s)) return res.status(400).json({ error: 'bad status' });
-  db.prepare('UPDATE listings SET status=? WHERE id=?').run(s, req.params.id);
-  audit(req.user.id, 'listing_' + s, 'listing', Number(req.params.id));
-  const own = db.prepare('SELECT user_id, title FROM listings WHERE id=?').get(req.params.id);
+  // A soft-deleted ad keeps its row so an open report still points at it, and the schema holds the rule
+  // "status='deleted' if and only if deleted_at is set". Writing any other status onto it broke that rule
+  // and came back as a bare 500. Say what is wrong instead: 404 if there is no such ad, 409 if it is deleted.
+  const target = db.prepare('SELECT id, user_id, title, deleted_at FROM listings WHERE id=?').get(req.params.id);
+  if (!target) return res.status(404).json({ error: 'not found' });
+  if (target.deleted_at) return res.status(409).json({ error: 'listing is deleted' });
+  db.prepare('UPDATE listings SET status=? WHERE id=? AND deleted_at IS NULL').run(s, target.id);
+  audit(req.user.id, 'listing_' + s, 'listing', target.id);
+  const own = target;
   if (own && (s === 'hidden' || s === 'rejected')) {
     notify(own.user_id, 'moderation', s === 'hidden' ? 'إعلانك اتخفى للمراجعة' : 'إعلانك اترفض', `«${own.title}» — راجع قواعد النشر ونصايح الأمان`, '/my/listings');
   }
@@ -2413,7 +3070,7 @@ app.post('/api/admin/listings/bulk-status', auth, adminOnly, (req, res) => {
   const { ids, status } = req.body || {};
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > 100 || !ids.every(Number.isInteger)) return res.status(400).json({ error: 'bad ids' });
   if (!['active', 'hidden', 'rejected'].includes(status)) return res.status(400).json({ error: 'bad status' });
-  const up = db.prepare('UPDATE listings SET status=? WHERE id=?');
+  const up = db.prepare('UPDATE listings SET status=? WHERE id=? AND deleted_at IS NULL');
   let n = 0;
   db.transaction(() => { for (const id of ids) { n += up.run(status, id).changes; audit(req.user.id, 'listing_' + status, 'listing', id, 'bulk'); } })();
   res.json({ ok: true, changed: n });
@@ -2613,17 +3270,62 @@ app.post('/api/whatsapp/webhook', (req, res) => {
   res.json({ ok: true, handled });
 });
 
+// ---------- Paymob webhook ----------
+// Paymob reports a transaction with a signed POST and puts the signature in the query string. The
+// signature covers 20 fields of body.obj in a fixed order, so it is checked before anything is read out
+// of the object; a forged "success" then never reaches the database. What the request does is decided in
+// payments/settle.js, which compares the amount to the stored intention and refuses a second delivery of
+// the same transaction - the two things that were missing before this route existed.
+//
+// 503 when the provider is not configured: this route moves money and must not be open by default.
+app.post('/api/paymob/webhook', (req, res) => {
+  const cfg = paymobConfig();
+  if (!cfg.ok || !cfg.hmacSecret) return res.status(503).json({ error: 'payment provider not configured' });
+  const hmac = String(req.query.hmac || req.get('x-paymob-hmac') || '');
+  const obj = req.body && req.body.obj;
+  if (!obj) return res.status(400).json({ error: 'no transaction object' });
+  let out;
+  try {
+    out = settleTransaction(db, { hmacSecret: cfg.hmacSecret, receivedHmac: hmac, obj });
+  } catch (e) {
+    // A settlement that throws has to be visible and retryable: the provider will redeliver, and the
+    // transaction id means the retry is safe.
+    console.error('paymob webhook failed:', e && e.message);
+    return res.status(500).json({ error: 'settlement failed' });
+  }
+  // The provider only needs the status code, but the body names the verdict so an operator reading logs
+  // can tell a settlement from a refusal without opening the database.
+  res.status(out.http).json({ verdict: out.verdict });
+});
+
 // ---------- static ----------
-// private chat media: only the two participants of a conversation containing that media may fetch it
+// private chat media: only the file's owner and the people they actually sent it to may fetch it.
+//
+// The rule used to be "some message mentions this path and I am in that conversation", which made
+// knowing a filename into a permission: anyone could write somebody else's path into a message and
+// read the file, and whoever wrote it first could lock the real owner out (the lookup took LIMIT 1
+// with no ORDER BY). Authorization now comes from the media row that the upload wrote, and a
+// message only counts as a reference when its sender is the file's owner.
+//   - the owner always opens their own file, even before it is sent anywhere
+//   - a recipient opens it once the owner's message references it in a conversation they are in
+//   - a file with no owner recorded (a row backfilled as legacy, or no row at all) keeps the old
+//     rule, because there is no owner to check against and those files predate the inventory
 app.get('/chat-media/:name', auth, (req, res) => {
   const name = String(req.params.name || '');
   if (!/^img-[a-z0-9-]+\.(png|jpe?g|webp|gif)$/.test(name)) return res.status(404).json({ error: 'not found' });
-  const path2 = '/chat-media/' + name;
-  const row = db.prepare(`SELECT c.buyer_id, c.seller_id FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE m.body=? LIMIT 1`).get(path2);
-  if (!row) return res.status(404).json({ error: 'not found' });
-  if (row.buyer_id !== req.user.id && row.seller_id !== req.user.id && !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
+  // who may read it is decided in media.canReadMedia, including the admin exception and its audit
+  // row. This route authorizes nothing itself: one rule, one place, so the two cannot disagree.
+  const access = canReadMedia(req.user, '/chat-media/' + name);
+  if (!access.allowed) return res.status(access.known ? 403 : 404).json({ error: access.known ? 'forbidden' : 'not found' });
   res.setHeader('Cache-Control', 'private, max-age=86400');
-  res.sendFile(path.join(CHAT_MEDIA_DIR, name));
+  // A row can outlive its file: deleted from disk, moved by a restore, or never copied to this host.
+  // The callback is the only thing standing between that and express's default error page, which
+  // carries the absolute path. So the error is answered here as plain JSON, with no path in it.
+  res.sendFile(path.join(CHAT_MEDIA_DIR, name), (err) => {
+    if (!err) return;
+    if (res.headersSent) return res.destroy();   // mid-stream: nothing truthful left to say
+    res.status(404).json({ error: 'not found' });
+  });
 });
 
 // ---------- mobile API ----------
@@ -2690,12 +3392,16 @@ app.delete('/api/devices/:id', auth, (req, res) => {
 });
 
 // What the app needs to know about this server before it shows a "verify your phone" screen.
+// A healthcheck that needs the database is not a healthcheck: if it queries, a slow query or a locked file
+// makes a healthy process look dead and a supervisor restarts it in a loop. No auth, no db, no disk.
+app.get('/api/health', (req, res) => res.json({ ok: true, uptime: Math.round(process.uptime()) }));
+
 app.get('/api/mobile/status', auth, (req, res) => {
   res.json({
     api_version: 1, live_channel: 'sse', live_channel_url: '/api/events',
     sms_configured: smsConfigured(), push_configured: pushConfigured(),
     otp_channel: messenger.preferred, whatsapp_configured: messenger.whatsappConfigured(),
-    uploads: { endpoint: '/api/uploads', method: 'POST', content_type: 'multipart/form-data', field: 'file', max_bytes: 2 * 1024 * 1024, formats: ['png', 'jpeg', 'webp', 'gif'] },
+    uploads: { endpoint: '/api/uploads', method: 'POST', content_type: 'multipart/form-data', field: 'file', max_bytes: UPLOAD_MAX_BYTES, max_request_bytes: MAX_UPLOAD_TOTAL_BYTES, max_files: 2, formats: ['png', 'jpeg', 'webp', 'gif'] },
     devices: (req.user ? db.prepare('SELECT COUNT(*) c FROM devices WHERE user_id=? AND revoked_at IS NULL').get(req.user.id).c : 0),
   });
 });
@@ -2703,38 +3409,110 @@ app.get('/api/mobile/status', auth, (req, res) => {
 // Multipart image upload for the mobile clients: the phone posts bytes, the server validates the
 // magic bytes, strips EXIF by re-encoding to webp, and answers with a URL. The old base64 path
 // (POST body {image: dataUrl}) still works for the web client.
-const UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
-function readMultipart(req, { maxBytes = UPLOAD_MAX_BYTES, maxFiles = 4 } = {}) {
+function readMultipart(req, { maxBytes = UPLOAD_MAX_BYTES, maxFiles = 2 } = {}) {
   return new Promise((resolve, reject) => {
     let bb;
     try { bb = busboy({ headers: req.headers, limits: { fileSize: maxBytes, files: maxFiles, fields: 8, parts: 12 } }); }
     catch { return reject(new Error('not multipart')); }
-    const files = []; let tooBig = false;
+    const files = []; let tooBig = false; let tooTotal = false; let total = 0; let tooMany = false;
     bb.on('file', (field, stream, info) => {
       const chunks = []; let size = 0;
-      stream.on('data', (d) => { size += d.length; if (size <= maxBytes) chunks.push(d); });
+      stream.on('data', (d) => {
+        size += d.length; total += d.length;
+        // the per-request ceiling is enforced while the body arrives, not after it is all in memory:
+        // checking afterwards meant a 24MB request was fully buffered before being refused.
+        if (total > MAX_UPLOAD_TOTAL_BYTES) { tooTotal = true; return; }
+        if (size <= maxBytes) chunks.push(d);
+      });
       stream.on('limit', () => { tooBig = true; });
       stream.on('end', () => { if (chunks.length) files.push({ field, filename: info.filename, mimeType: info.mimeType, buf: Buffer.concat(chunks) }); });
     });
+    // busboy stops at the file limit and says nothing: the fifth file vanished while the response said
+    // 201, so the seller believed it uploaded. This turns that into a refusal the client can show.
+    bb.on('filesLimit', () => { tooMany = true; });
+    bb.on('partsLimit', () => { tooMany = true; }); // a ninth field silently dropped the fourth file
     bb.on('error', reject);
-    bb.on('close', () => resolve({ files, tooBig }));
+    bb.on('close', () => resolve({ files, tooBig, tooTotal, tooMany }));
     req.pipe(bb);
   });
 }
-app.post('/api/uploads', auth, async (req, res) => {
+// The listings and chat doors convert images too, so they hit the same queue as /api/uploads. Before
+// this, a full queue threw UPLOAD_BUSY out of sanitizeImageList, the error middleware turned it into a
+// bare 500, and the seller was told "server error" with no way to know whether to retry.
+const queueFull = (res) => {
+  res.set('Retry-After', '30');
+  return res.status(503).json({ error: 'queue_full', retry_after: 30, message: 'السيرفر مشغول في تحويل الصور دلوقتي. جرّب تاني بعد ٣٠ ثانية.' });
+};
+
+// In-flight uploads, checked before a single byte of the body is read. A check after readMultipart would
+// let 48 concurrent requests swallow their 10MB each before any of them got a 503, and then the cap would
+// be decoration. 16 in flight (2 converting, 14 queued) is the number the memory budget in the README is
+// built on.
+const UPLOAD_MAX_IN_FLIGHT = 16;
+let uploadsInFlight = 0;
+const uploadGate = (req, res, next) => {
+  if (uploadsInFlight >= UPLOAD_MAX_IN_FLIGHT) {
+    res.set('Retry-After', '30');
+    // Answer first, then close the socket. Without the destroy the client keeps sending its 10MB into a
+    // connection nobody is reading, and the memory the gate was meant to save is spent on the body of a
+    // request that was already refused.
+    res.on('finish', () => { try { req.destroy(); } catch { /* already gone */ } });
+    res.status(503).json({ error: 'queue_full', retry_after: 30, message: 'السيرفر مشغول في تحويل الصور دلوقتي. جرّب تاني بعد ٣٠ ثانية.' });
+    return;
+  }
+  uploadsInFlight++;
+  let done = false;
+  const release = () => { if (!done) { done = true; uploadsInFlight--; } };
+  res.on('finish', release); res.on('close', release);
+  next();
+};
+
+app.post('/api/uploads', auth, uploadGate, async (req, res) => {
   if (!/^multipart\/form-data/i.test(String(req.headers['content-type'] || ''))) return res.status(415).json({ error: 'multipart/form-data required' });
   if (!RL_OFF && !uploadRateOk(req.user.id)) return res.status(429).json({ error: 'rate limited', retry: '10 دقايق (رفع صور)' });
   let parsed;
   try { parsed = await readMultipart(req); } catch { return res.status(400).json({ error: 'invalid multipart body' }); }
+  if (parsed.tooTotal) return res.status(413).json({ error: 'request too large', max_total_bytes: MAX_UPLOAD_TOTAL_BYTES, max_bytes: UPLOAD_MAX_BYTES });
   if (parsed.tooBig) return res.status(413).json({ error: 'file too large', max_bytes: UPLOAD_MAX_BYTES });
+  if (parsed.tooMany) return res.status(400).json({ error: 'too many files', max_files: 2, message: 'أقصى عدد صور في الطلب الواحد صورتين. ارفعهم واحدة واحدة.' });
+  // The per-file cap is 10MB and there are up to four files, so one request could otherwise hand the box
+  // 40MB of buffers to decode at once. Twenty covers a listing's four phone photos.
+  const totalBytes = parsed.files.reduce((s2, f) => s2 + f.buf.length, 0);
+  if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) return res.status(413).json({ error: 'request too large', max_total_bytes: MAX_UPLOAD_TOTAL_BYTES, max_bytes: UPLOAD_MAX_BYTES });
   if (!parsed.files.length) return res.status(400).json({ error: 'no file field' });
   const kind = req.query.kind === 'chat' ? 'chat' : 'listing';
+  // the inventory records what an upload is for. An avatar lives in the same folder as a listing
+  // image, so the only difference is the label: `?kind=avatar` keeps the row honest.
+  const mediaKind = req.query.kind === 'chat' ? 'chat' : req.query.kind === 'avatar' ? 'avatar' : 'listing';
   const dir = kind === 'chat' ? CHAT_MEDIA_DIR : UPLOADS_DIR;
   const prefix = kind === 'chat' ? '/chat-media/' : '/uploads/';
+  const batch = parsed.files.slice(0, 2); // two files at the per-file cap is exactly the 20MB ceiling
+  // the incoming bytes are an upper bound: the saved file is re-encoded and usually smaller, so the
+  // quota can refuse a hair early but never lets an account past the cap
+  if (overQuota(req.user.id, batch.reduce((s, f) => s + f.buf.length, 0))) return res.status(413).json(quotaBody(req.user.id));
+  // Validate and encode the WHOLE batch before anything is written. The old loop wrote file 1 and then
+  // refused file 2, so `[jpeg, heic]` left a file and a media row the client never got a URL for, while
+  // `[heic, jpeg]` left nothing. The quota is SUM(bytes) with no DELETE, so that orphan ate the seller's
+  // quota permanently. Now every rejection is pre-side-effect, whatever order the files arrive in.
+  const encoded = [];
+  for (const f of batch) {
+    // A HEIC photo is not a broken upload, it is the iPhone default. Name it so the client can tell the
+    // seller what to do (switch the camera to "Most Compatible", or upload from the browser) instead of
+    // showing "invalid image" to someone whose photo is perfectly fine.
+    if (isHeifContainer(f.buf)) return res.status(415).json({
+      error: 'heic_not_supported', accepts: ['png', 'jpeg', 'webp', 'gif'], max_bytes: UPLOAD_MAX_BYTES,
+      message: 'الصورة بصيغة HEIC (صيغة آيفون الافتراضية). غيّر إعداد الكاميرا لـ «Most Compatible»، أو ارفع الصورة من المتصفح.',
+    });
+    let enc;
+    try { enc = await encodeImageBuffer(f.buf); }
+    catch (e) { if (isBusyError(e)) { res.set('Retry-After', '30'); return res.status(503).json({ error: 'queue_full', retry_after: 30 }); } throw e; }
+    if (!enc) return res.status(400).json({ error: 'invalid image', accepts: ['png', 'jpeg', 'webp', 'gif'], max_bytes: UPLOAD_MAX_BYTES });
+    encoded.push(enc);
+  }
   const out = [];
-  for (const f of parsed.files.slice(0, 4)) {
-    const saved = await saveImageBuffer(f.buf, dir);
-    if (!saved) return res.status(400).json({ error: 'invalid image', accepts: ['png', 'jpeg', 'webp', 'gif'], max_bytes: UPLOAD_MAX_BYTES });
+  for (const enc of encoded) {
+    const saved = writeEncodedImage(enc, dir);
+    recordMedia({ userId: req.user.id, kind: mediaKind, key: prefix + saved.name, bytes: saved.bytes, checksum: fileChecksum(dir, saved.name) });
     out.push({ url: prefix + saved.name, width: saved.width, height: saved.height, bytes: saved.bytes, content_type: saved.contentType });
   }
   res.status(201).json({ kind, files: out });
@@ -2845,7 +3623,28 @@ app.delete('/api/auth/devices/:device', auth, (req, res) => {
   res.json({ ok: true, revoked_tokens: n });
 });
 
-const server = app.listen(PORT, () => console.log(`Souq Mostamal running on http://localhost:${PORT}`));
+// ---------- the end of the API surface ----------
+// Everything under /api answers JSON, including the paths that do not exist: an HTML 404 page from
+// the framework's default handler tells an API client nothing and leaks nothing useful either.
+app.use('/api', (req, res) => res.status(404).json({ error: 'not found', code: 'not_found' }));
+// A missing upload is a 404, not the single-page app's index.html (which used to answer 200).
+app.use('/uploads', (req, res) => res.status(404).json({ error: 'not found', code: 'not_found' }));
+// Last resort: an unexpected throw answers JSON with no stack and no disk path. Before this, an
+// exception anywhere returned Express's HTML error page with the absolute server path in it.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  // A client error keeps its own status: a malformed JSON body is a 400 and an oversized body is a
+  // 413, and swallowing either into a 500 would tell the client to retry something it must fix.
+  const status = Number(err && (err.status || err.statusCode)) || 500;
+  if (status < 500) return res.status(status).json({ error: 'bad request', code: 'bad_request' });
+  console.error('unhandled', req.method, req.originalUrl, err && err.message);
+  res.status(500).json({ error: 'server error', code: 'internal' });
+});
+
+// Bind to loopback unless the operator says otherwise: an accidental 0.0.0.0 bind puts the site on every interface the box has,
+// which is how a dev machine ends up serving the internet. SOUQ_HOST=0.0.0.0 is the explicit opt-in for a real deployment.
+const HOST = String(process.env.SOUQ_HOST || '127.0.0.1').trim();
+const server = app.listen(PORT, HOST, () => console.log(`Souq Mostamal running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`));
 // slow-client (slowloris) limits: a client has 15 s to send headers and 60 s to finish a request
 server.headersTimeout = 15000; server.requestTimeout = 60000; server.keepAliveTimeout = 5000; server.maxHeadersCount = 60;
 

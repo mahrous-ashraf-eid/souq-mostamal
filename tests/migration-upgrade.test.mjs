@@ -85,7 +85,7 @@ test('a database from the last release upgrades to the current version', () => {
   const { db } = copyFixture('version');
   assert.equal(currentVersion(db), 10, 'the fixture must start where the last release left it');
   const result = runMigrations(db, { check: false });
-  assert.deepEqual(result.applied, [11, 12]);
+  assert.deepEqual(result.applied, MIGRATIONS.filter((m) => m.version > 10).map((m) => m.version));
   assert.equal(currentVersion(db), LATEST_VERSION);
   const report = checkSchema(db, { latestVersion: LATEST_VERSION });
   assert.equal(report.ok, true, report.problems.join('; '));
@@ -179,7 +179,13 @@ test('every price keeps its value when it becomes an integer count of piastres',
   assert.equal(db.prepare('SELECT rate_minor FROM rent_requests WHERE id=1').get().rate_minor, 15025);
   assert.equal(db.prepare('SELECT max_budget_minor FROM wanted_posts WHERE id=1').get().max_budget_minor, 500000);
   assert.deepEqual(db.prepare('SELECT price_minor FROM price_history ORDER BY id').all().map((r) => r.price_minor), [26000, 0]);
-  assert.equal(db.prepare('SELECT rent_deposit_minor, rent_min_minor, rent_max_minor FROM listings WHERE id=4').get().rent_deposit_minor, 100000);
+  assert.equal(db.prepare('SELECT rent_deposit_minor FROM listings WHERE id=4').get().rent_deposit_minor, 100000);
+  // rent_min_minor and rent_max_minor are gone as of migration 22: they were months x 100 for a duration
+  // bound that is not money. This assertion moved from "the twin has the value" to "the twin does not
+  // exist", because that is the decision now (§14.1: the test changes with the decision, and says why).
+  const listingCols = new Set(db.prepare('PRAGMA table_info(listings)').all().map((c) => c.name));
+  assert.equal(listingCols.has('rent_min_minor'), false);
+  assert.equal(listingCols.has('rent_max_minor'), false);
 
   // Half a piastre cannot be stored, so it is rounded and named in the migration log rather than lost.
   const note = db.prepare('SELECT note FROM migration_log WHERE version=12').get().note;

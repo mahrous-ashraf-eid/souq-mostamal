@@ -8,13 +8,60 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { fetchListing, fetchMeta, formatPrice, imageUrl, type ListingDetail, type Meta, type Seller } from '../../src/api';
+import {
+  fetchListing,
+  fetchMeta,
+  fetchMyOffers,
+  formatPrice,
+  imageUrl,
+  isSuperseded,
+  rateSeller,
+  toggleFavorite,
+  makeOffer,
+  readPrivate,
+  respondToOffer,
+  confirmOfferReceipt,
+  startChat,
+  type ApiError,
+  type ListingDetail,
+  type Meta,
+  type Offer,
+  type Seller,
+} from '../../src/api';
+import {
+  formatAmount,
+  listingOffers,
+  offerActions,
+  offerErrorText,
+  offerHint,
+  statusLabel,
+  type OfferActionKey,
+} from '../../src/offers-view';
 import { useAuth } from '../../src/auth';
+import { DEALS, RATINGS, VIEWS, countAr } from '../../src/arabic-count';
+import { favoriteLabel } from '../../src/favorites-view';
+import {
+  RATE_CANCEL,
+  RATE_COMMENT,
+  RATE_FAILED,
+  RATE_OPEN_LABEL,
+  RATE_SAVE,
+  RATE_THANKS,
+  RATE_TITLE,
+  RATE_YOURS,
+  RATE_YOURS_ALREADY,
+  canRateNow,
+  cleanComment,
+  commentCount,
+  rateDisabled,
+  ratingError,
+} from '../../src/seller-view';
 import { colors, fonts, radius, shadow, space } from '../../src/theme';
 import { useRowWidth } from '../../src/useRowWidth';
 
@@ -87,11 +134,35 @@ export default function ListingDetailScreen() {
   const [notice, setNotice] = useState('');
   const [meta, setMeta] = useState<Meta | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The viewer's own offers on this ad, from /api/my/offers: the ones they received as the seller, or the one they
+  // made as a buyer. Nobody else's offers are in that list to begin with, so nothing here is another person's data.
+  const [myOffers, setMyOffers] = useState<Offer[]>([]);
+  const [offerBusy, setOfferBusy] = useState<{ id: number; key: OfferActionKey } | null>(null);
+  const [offerNotice, setOfferNotice] = useState<string | null>(null);
+  const [counterFor, setCounterFor] = useState<number | null>(null);
+  const [counterText, setCounterText] = useState('');
+  const [offerOpen, setOfferOpen] = useState(false);
+  const [offerAmount, setOfferAmount] = useState('');
+  const [offerSending, setOfferSending] = useState(false);
+  const offerInFlight = useRef<number | null>(null);
+  // The rating sheet: only for a closed deal, only once per ad, and the stars are whole 1..5 like the site's.
+  const [rateOpen, setRateOpen] = useState(false);
+  const [rateStars, setRateStars] = useState(5);
+  const [rateComment, setRateComment] = useState('');
+  const [rateBusy, setRateBusy] = useState(false);
+  const rateInFlight = useRef(false);
+  // The heart. The server answers `is_favorite` on the ad itself, so the screen starts from that answer and only
+  // changes it when a toggle comes back saying so.
+  const [saved, setSaved] = useState<boolean | null>(null);
+  const [favBusy, setFavBusy] = useState(false);
+  const favInFlight = useRef(false);
 
   const load = useCallback(async () => {
     setStatus('loading');
     try {
-      setData(await fetchListing(String(id)));
+      const fresh = await fetchListing(String(id));
+      setData(fresh);
+      setSaved(!!fresh.is_favorite);
       setStatus('ready');
     } catch (e) {
       setStatus((e as { code?: number }).code === 404 ? 'notfound' : 'error');
@@ -116,18 +187,130 @@ export default function ListingDetailScreen() {
     if (noticeTimer.current) clearTimeout(noticeTimer.current);
   }, []);
 
-  // Chat and offers need an account. Signed out, the button leads to the sign-in screen. Signed
-  // in, those screens are not built yet, and the notice says exactly that instead of pretending a
-  // message went out.
-  const onAction = () => {
+  // The person's own offers on this listing. A signed-out visitor has none to fetch, and a private read that lands
+  // after the session moved is dropped by readPrivate instead of being painted.
+  const loadOffers = useCallback(async () => {
+    if (!user) {
+      setMyOffers([]);
+      return;
+    }
+    try {
+      const data = await readPrivate(fetchMyOffers);
+      setMyOffers(listingOffers(data.offers || [], String(id)));
+    } catch (e) {
+      if (isSuperseded(e)) return;
+      setMyOffers([]);
+    }
+  }, [user, id]);
+
+  useEffect(() => {
+    void loadOffers();
+  }, [loadOffers]);
+
+  const runOffer = async (o: Offer, key: OfferActionKey, counterAmount?: number) => {
+    if (offerInFlight.current !== null) return;
+    offerInFlight.current = o.id;
+    setOfferBusy({ id: o.id, key });
+    setOfferNotice(null);
+    try {
+      if (key === 'confirm') await confirmOfferReceipt(o.id);
+      else await respondToOffer(o.id, key, counterAmount);
+      setCounterFor(null);
+      setCounterText('');
+      await loadOffers();
+    } catch (e) {
+      setOfferNotice(offerErrorText(e as ApiError));
+      await loadOffers();
+    } finally {
+      offerInFlight.current = null;
+      setOfferBusy(null);
+    }
+  };
+
+  // «كلّم في الشات»: the server finds the thread with this seller or opens one, and the app goes to it.
+  const openChat = async () => {
     if (!user) {
       router.push('/login');
       return;
     }
-    setNotice('الشات والعروض لسه مش جاهزين في التطبيق — شغالين عليهم');
-    if (noticeTimer.current) clearTimeout(noticeTimer.current);
-    noticeTimer.current = setTimeout(() => setNotice(''), 4000);
+    try {
+      const r = await startChat(String(id));
+      router.push(`/chat/${r.conversation_id}`);
+    } catch (e) {
+      const status = (e as ApiError)?.status;
+      const code = (e as ApiError)?.code;
+      setNotice(
+        status === 400 && code === 'cannot chat with yourself'
+          ? 'ده إعلانك انت — مفيش محادثة مع نفسك.'
+          : status === 403
+            ? 'مش قادرين نفتح محادثة على الإعلان ده.'
+            : offerErrorText(e as ApiError),
+      );
+    }
   };
+
+  const sendOffer = async () => {
+    if (offerSending) return;
+    const amount = Number(offerAmount.replace(/[^\d.]/g, ''));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setOfferNotice('اكتب سعر صحيح أكبر من صفر');
+      return;
+    }
+    setOfferSending(true);
+    setOfferNotice(null);
+    try {
+      await makeOffer(String(id), amount);
+      setOfferOpen(false);
+      setOfferAmount('');
+      await loadOffers();
+    } catch (e) {
+      const code = (e as ApiError)?.code;
+      setOfferNotice(
+        code === 'you already have a pending offer'
+          ? 'عندك عرض مستني رد البائع على الإعلان ده بالفعل.'
+          : code === 'listing not active'
+            ? 'الإعلان ده خلص أو اتشال — مش هينفع تعرض عليه.'
+            : offerErrorText(e as ApiError),
+      );
+    } finally {
+      setOfferSending(false);
+    }
+  };
+
+  const isMine = !!user && !!data?.seller && user.id === data.seller.id;
+
+  const toggleSaved = async () => {
+    if (favInFlight.current || !data) return;
+    favInFlight.current = true;
+    setFavBusy(true);
+    try {
+      const r = await readPrivate(() => toggleFavorite(data.id));
+      setSaved(!!r?.favorite);
+    } catch (e) {
+      if (!isSuperseded(e)) setNotice('مش قادرين نغيّر المفضلة دلوقتي — جرّب تاني');
+    } finally {
+      favInFlight.current = false;
+      setFavBusy(false);
+    }
+  };
+  const sendRating = async () => {
+    if (rateInFlight.current || !data?.seller) return;
+    rateInFlight.current = true;
+    setRateBusy(true);
+    try {
+      await readPrivate(() => rateSeller(data.seller!.id, data.id, rateStars, cleanComment(rateComment)));
+      setRateOpen(false);
+      setRateComment('');
+      setNotice(RATE_THANKS);
+      await load();
+    } catch (e) {
+      if (!isSuperseded(e)) setNotice(ratingError((e as { status?: number }).status || 0) || RATE_FAILED);
+    } finally {
+      rateInFlight.current = false;
+      setRateBusy(false);
+    }
+  };
+  const ownOffers = myOffers;
 
   // Deep links have no history to go back to, so fall back to Home instead of a dead arrow.
   const goBack = () => (router.canGoBack() ? router.back() : router.replace('/'));
@@ -152,7 +335,27 @@ export default function ListingDetailScreen() {
           <Ionicons name="chevron-forward" size={22} color={colors.cream} />
         </Pressable>
         <Text style={styles.topTitle}>تفاصيل الإعلان</Text>
-        <View style={styles.topSpacer} />
+        {user && !isMine && data ? (
+          <Pressable
+            onPress={() => void toggleSaved()}
+            disabled={favBusy}
+            hitSlop={12}
+            accessibilityRole="button"
+            accessibilityLabel={favoriteLabel(!!saved)}
+            accessibilityState={{ selected: !!saved, disabled: favBusy, busy: favBusy }}
+            // a heart is a toggle button: aria-pressed is what a screen reader reads on the web build
+            aria-pressed={!!saved}
+            testID="listing-favorite"
+          >
+            {favBusy ? (
+              <ActivityIndicator size="small" color={colors.cream} />
+            ) : (
+              <Ionicons name={saved ? 'heart' : 'heart-outline'} size={22} color={saved ? colors.gold : colors.cream} />
+            )}
+          </Pressable>
+        ) : (
+          <View style={styles.topSpacer} />
+        )}
       </View>
 
       <View ref={body.ref} onLayout={body.onLayout} testID="detail-body" style={styles.body}>
@@ -248,14 +451,20 @@ export default function ListingDetailScreen() {
               <View style={styles.metaRow}>
                 <Meta icon="location-outline" text={data.city ? `${data.governorate} · ${data.city}` : data.governorate} />
                 <Meta icon="pricetag-outline" text={data.condition || ''} />
-                <Meta icon="eye-outline" text={`${data.views} مشاهدة`} />
+                <Meta icon="eye-outline" text={countAr(data.views, VIEWS)} />
                 <Meta icon="time-outline" text={whenText(data.created_at)} />
               </View>
             </View>
 
             {data.seller ? (
               <View style={styles.card}>
-                <View style={styles.sellerRow}>
+                <Pressable
+                  style={styles.sellerRow}
+                  onPress={() => router.push(`/seller/${data.seller!.id}` as never)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`بروفايل ${data.seller.name}`}
+                  testID="listing-seller-link"
+                >
                   <View style={styles.avatar}>
                     <Text style={styles.avatarText}>{data.seller.name.trim().charAt(0)}</Text>
                   </View>
@@ -275,12 +484,12 @@ export default function ListingDetailScreen() {
                       {data.seller.rating_avg !== null ? (
                         <Meta
                           icon="star"
-                          text={`${data.seller.rating_avg} (${data.seller.rating_count} تقييم)`}
+                          text={`${data.seller.rating_avg} (${countAr(data.seller.rating_count, RATINGS)})`}
                         />
                       ) : (
                         <Meta icon="star-outline" text="لسه مفيش تقييمات" />
                       )}
-                      <Meta icon="checkmark-done-outline" text={data.seller.deals_completed ? `${data.seller.deals_completed} عملية مكتملة` : ''} />
+                      <Meta icon="checkmark-done-outline" text={data.seller.deals_completed ? countAr(data.seller.deals_completed, DEALS) : ''} />
                     </View>
                     <View style={styles.metaRow}>
                       <Meta icon="time-outline" text={activityText(data.seller)} />
@@ -288,7 +497,80 @@ export default function ListingDetailScreen() {
                       <Meta icon="calendar-outline" text={memberText(data.seller.member_since)} />
                     </View>
                   </View>
-                </View>
+                  <Ionicons name="chevron-back" size={16} color={colors.muted} />
+                </Pressable>
+
+                {rateOpen ? (
+                  <View style={styles.rateSheet} testID="listing-rate-sheet">
+                    <Text style={styles.rateTitle}>{RATE_TITLE}</Text>
+                    <Text style={styles.rateLabel}>{RATE_YOURS}</Text>
+                    <View style={styles.starRow}>
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <Pressable
+                          key={n}
+                          onPress={() => setRateStars(n)}
+                          disabled={rateBusy}
+                          hitSlop={6}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${n} نجوم`}
+                          accessibilityState={{ selected: n <= rateStars, disabled: rateBusy }}
+                          testID={`listing-rate-star-${n}`}
+                        >
+                          <Ionicons name={n <= rateStars ? 'star' : 'star-outline'} size={26} color={colors.gold} />
+                        </Pressable>
+                      ))}
+                    </View>
+                    <TextInput
+                      value={rateComment}
+                      onChangeText={(t) => setRateComment(cleanComment(t))}
+                      multiline
+                      placeholder={RATE_COMMENT}
+                      placeholderTextColor={colors.muted}
+                      style={styles.rateInput}
+                      editable={!rateBusy}
+                      accessibilityLabel={RATE_COMMENT}
+                      testID="listing-rate-comment"
+                    />
+                    <Text style={styles.rateCount} testID="listing-rate-count">{commentCount(rateComment)}</Text>
+                    <View style={styles.rateRow}>
+                      <Pressable
+                        style={[styles.primaryBtn, styles.rateBtn]}
+                        onPress={() => void sendRating()}
+                        disabled={rateDisabled({ busy: rateBusy, stars: rateStars })}
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: rateDisabled({ busy: rateBusy, stars: rateStars }), busy: rateBusy }}
+                        testID="listing-rate-save"
+                      >
+                        {rateBusy ? <ActivityIndicator color={colors.cream} /> : <Text style={styles.primaryText}>{RATE_SAVE}</Text>}
+                      </Pressable>
+                      <Pressable
+                        style={[styles.accentBtn, styles.rateBtn]}
+                        onPress={() => { setRateOpen(false); setRateComment(''); }}
+                        disabled={rateBusy}
+                        accessibilityRole="button"
+                        testID="listing-rate-cancel"
+                      >
+                        <Text style={styles.accentText}>{RATE_CANCEL}</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <>
+                    {canRateNow({ hasUser: !!user, canRate: !!data.can_rate, myRating: data.my_rating_of_seller ?? null }) ? (
+                      <Pressable
+                        style={styles.rateOpenBtn}
+                        onPress={() => setRateOpen(true)}
+                        accessibilityRole="button"
+                        testID="listing-rate-open"
+                      >
+                        <Text style={styles.rateOpenText}>{RATE_OPEN_LABEL}</Text>
+                      </Pressable>
+                    ) : null}
+                    {data.my_rating_of_seller ? (
+                      <Text style={styles.rateMine} testID="listing-rate-mine">{RATE_YOURS_ALREADY(data.my_rating_of_seller.stars)}</Text>
+                    ) : null}
+                  </>
+                )}
               </View>
             ) : null}
 
@@ -327,6 +609,112 @@ export default function ListingDetailScreen() {
               </View>
             </View>
 
+            {ownOffers.length ? (
+              <View style={styles.card} testID="listing-offers">
+                <Text style={styles.sectionTitle}>العروض على الإعلان ده</Text>
+                {offerNotice ? (
+                  <View style={styles.offerNoticeBox} testID="listing-offer-notice">
+                    <Text style={styles.offerNoticeText}>{offerNotice}</Text>
+                  </View>
+                ) : null}
+                {ownOffers.map((o) => {
+                  const actions = offerActions(o);
+                  const hint = offerHint(o);
+                  const rowBusy = offerBusy?.id === o.id;
+                  const counterOpen = counterFor === o.id;
+                  return (
+                    <View key={o.id} style={styles.offerRow} testID={`listing-offer-${o.id}`}>
+                      <View style={styles.offerTop}>
+                        <Text style={styles.offerAmount}>{formatAmount(o.amount)}</Text>
+                        <Text style={[styles.offerStatus, o.status === 'accepted' ? styles.offerStatusOk : null]}>
+                          {statusLabel(o.status)}
+                        </Text>
+                      </View>
+                      <Text style={styles.offerParty} numberOfLines={1}>
+                        {o.role === 'seller' ? 'من ' : 'عرضك لـ '}
+                        {o.other_party?.name || 'مستخدم'}
+                      </Text>
+                      {hint ? <Text style={styles.offerHint}>{hint}</Text> : null}
+                      {counterOpen ? (
+                        <View style={styles.counterBox}>
+                          <TextInput
+                            value={counterText}
+                            onChangeText={setCounterText}
+                            keyboardType="numeric"
+                            placeholder="السعر المضاد (ج.م)"
+                            placeholderTextColor={colors.muted}
+                            style={styles.counterInput}
+                            editable={!rowBusy}
+                            accessibilityLabel="السعر المضاد"
+                            testID={`listing-counter-input-${o.id}`}
+                          />
+                          <View style={styles.offerActions}>
+                            <Pressable
+                              onPress={() => {
+                                const amount = Number(counterText.replace(/[^\d.]/g, ''));
+                                if (!Number.isFinite(amount) || amount <= 0) {
+                                  setOfferNotice('اكتب سعر صحيح أكبر من صفر');
+                                  return;
+                                }
+                                void runOffer(o, 'counter', amount);
+                              }}
+                              disabled={rowBusy}
+                              accessibilityRole="button"
+                              style={({ pressed }) => [styles.offerBtn, styles.offerBtnPrimary, pressed ? styles.pressed : null, rowBusy ? styles.offerBtnDisabled : null]}
+                            >
+                              <Text style={styles.offerBtnPrimaryText}>ابعت العرض المضاد</Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => {
+                                setCounterFor(null);
+                                setCounterText('');
+                              }}
+                              disabled={rowBusy}
+                              accessibilityRole="button"
+                              style={({ pressed }) => [styles.offerBtn, styles.offerBtnGhost, pressed ? styles.pressed : null]}
+                            >
+                              <Text style={styles.offerBtnGhostText}>إلغاء</Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      ) : actions.length ? (
+                        <View style={styles.offerActions}>
+                          {actions.map((a) => (
+                            <Pressable
+                              key={a.key}
+                              onPress={() => (a.key === 'counter' ? setCounterFor(o.id) : void runOffer(o, a.key))}
+                              disabled={rowBusy}
+                              accessibilityRole="button"
+                              accessibilityState={{ disabled: rowBusy, busy: rowBusy && offerBusy?.key === a.key }}
+                              testID={`listing-offer-${o.id}-${a.key}`}
+                              style={({ pressed }) => [
+                                styles.offerBtn,
+                                a.tone === 'primary' ? styles.offerBtnPrimary : a.tone === 'danger' ? styles.offerBtnDanger : styles.offerBtnGhost,
+                                pressed ? styles.pressed : null,
+                                rowBusy ? styles.offerBtnDisabled : null,
+                              ]}
+                            >
+                              {rowBusy && offerBusy?.key === a.key ? (
+                                <ActivityIndicator color={a.tone === 'primary' ? colors.cream : colors.navy} />
+                              ) : (
+                                <Text
+                                  style={
+                                    a.tone === 'primary' ? styles.offerBtnPrimaryText : a.tone === 'danger' ? styles.offerBtnDangerText : styles.offerBtnGhostText
+                                  }
+                                >
+                                  {a.label}
+                                </Text>
+                              )}
+                            </Pressable>
+                          ))}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+
             <View style={styles.safety}>
               <Ionicons name="shield-half-outline" size={16} color={colors.navySoft} />
               <Text style={styles.safetyText}>
@@ -348,14 +736,61 @@ export default function ListingDetailScreen() {
                 <View style={styles.disabledBar}>
                   <Text style={styles.disabledText}>{statusText(data.status)}</Text>
                 </View>
+              ) : isMine ? (
+                // Your own ad: there is nobody to chat with and nobody to offer, and the server refuses both. The
+                // offers block above is where your ad's offers live.
+                <View style={styles.disabledBar}>
+                  <Text style={styles.disabledText}>ده إعلانك — العروض اللي جالك فوق</Text>
+                </View>
+              ) : offerOpen ? (
+                <View style={styles.offerComposer} testID="listing-offer-composer">
+                  <TextInput
+                    value={offerAmount}
+                    onChangeText={setOfferAmount}
+                    keyboardType="numeric"
+                    placeholder="السعر اللي انت عايزه (ج.م)"
+                    placeholderTextColor={colors.muted}
+                    style={styles.counterInput}
+                    editable={!offerSending}
+                    accessibilityLabel="السعر اللي انت عايزه"
+                    testID="listing-offer-input"
+                  />
+                  <View style={styles.offerComposerRow}>
+                    <Pressable
+                      style={[styles.primaryBtn, styles.offerComposerBtn]}
+                      onPress={() => void sendOffer()}
+                      disabled={offerSending}
+                      accessibilityRole="button"
+                      testID="listing-offer-send"
+                    >
+                      {offerSending ? <ActivityIndicator color={colors.cream} /> : <Text style={styles.primaryText}>ابعت العرض</Text>}
+                    </Pressable>
+                    <Pressable
+                      style={[styles.accentBtn, styles.offerComposerBtn]}
+                      onPress={() => {
+                        setOfferOpen(false);
+                        setOfferAmount('');
+                      }}
+                      disabled={offerSending}
+                      accessibilityRole="button"
+                    >
+                      <Text style={styles.accentText}>إلغاء</Text>
+                    </Pressable>
+                  </View>
+                </View>
               ) : (
                 <>
-                  <Pressable style={styles.primaryBtn} onPress={onAction} accessibilityRole="button">
+                  <Pressable style={styles.primaryBtn} onPress={() => void openChat()} accessibilityRole="button" testID="listing-chat">
                     <Ionicons name="chatbubbles-outline" size={18} color={colors.cream} />
                     <Text style={styles.primaryText}>كلّم في الشات</Text>
                   </Pressable>
                   {data.listing_type === 'sale' ? (
-                    <Pressable style={styles.accentBtn} onPress={onAction} accessibilityRole="button">
+                    <Pressable
+                      style={styles.accentBtn}
+                      onPress={() => (user ? setOfferOpen(true) : router.push('/login'))}
+                      accessibilityRole="button"
+                      testID="listing-make-offer"
+                    >
                       <Text style={styles.accentText}>اعرض سعر</Text>
                     </Pressable>
                   ) : null}
@@ -450,6 +885,23 @@ const styles = StyleSheet.create({
   metaItem: { flexDirection: 'row', alignItems: 'center', gap: space(1) },
   metaText: { fontFamily: fonts.regular, fontSize: 11.5, color: colors.muted },
   sellerRow: { flexDirection: 'row', alignItems: 'flex-start', gap: space(3) },
+  rateSheet: { marginTop: space(3), borderTopWidth: 1, borderTopColor: colors.line, paddingTop: space(3) },
+  rateTitle: { fontFamily: fonts.bold, fontSize: 13.5, color: colors.navy, textAlign: 'right' },
+  rateLabel: { fontFamily: fonts.regular, fontSize: 11.5, color: colors.muted, textAlign: 'right', marginTop: space(1) },
+  starRow: { flexDirection: 'row-reverse', justifyContent: 'center', gap: space(2), marginVertical: space(2) },
+  rateInput: {
+    borderWidth: 1, borderColor: colors.line, borderRadius: radius.sm, padding: space(2.5),
+    fontFamily: fonts.regular, fontSize: 12.5, color: colors.ink, textAlign: 'right', minHeight: 64, textAlignVertical: 'top',
+  },
+  rateCount: { fontFamily: fonts.regular, fontSize: 10.5, color: colors.muted, textAlign: 'left', marginTop: space(1) },
+  rateRow: { flexDirection: 'row-reverse', gap: space(2), marginTop: space(2) },
+  rateBtn: { flex: 1 },
+  rateOpenBtn: {
+    marginTop: space(3), borderWidth: 1, borderColor: colors.navy, borderRadius: radius.md,
+    paddingVertical: space(2.5), alignItems: 'center',
+  },
+  rateOpenText: { fontFamily: fonts.medium, fontSize: 12.5, color: colors.navy },
+  rateMine: { fontFamily: fonts.medium, fontSize: 12, color: colors.gold, textAlign: 'right', marginTop: space(3) },
   avatar: {
     width: 44,
     height: 44,
@@ -544,4 +996,48 @@ const styles = StyleSheet.create({
     paddingVertical: space(3.5),
   },
   disabledText: { fontFamily: fonts.bold, fontSize: 13.5, color: colors.muted },
+  pressed: { opacity: 0.75 },
+  offerRow: {
+    borderTopWidth: 1,
+    borderTopColor: colors.line,
+    paddingTop: space(2.5),
+    marginTop: space(2.5),
+  },
+  offerTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  offerAmount: { fontFamily: fonts.bold, fontSize: 16, color: colors.ink, textAlign: 'right' },
+  offerStatus: { fontFamily: fonts.medium, fontSize: 11, color: colors.muted },
+  offerStatusOk: { color: '#1E6B45' },
+  offerParty: { fontFamily: fonts.regular, fontSize: 11.5, color: colors.muted, textAlign: 'right', marginTop: 2 },
+  offerHint: { fontFamily: fonts.regular, fontSize: 11, color: colors.muted, textAlign: 'right', marginTop: space(1.5) },
+  offerNoticeBox: { backgroundColor: colors.goldSoft, borderRadius: radius.sm, padding: space(2.5), marginBottom: space(2) },
+  offerNoticeText: { fontFamily: fonts.medium, fontSize: 11.5, color: colors.navy, textAlign: 'right' },
+  offerActions: { flexDirection: 'row', justifyContent: 'flex-end', flexWrap: 'wrap', gap: space(2), marginTop: space(2) },
+  offerBtn: { minHeight: 36, minWidth: 68, paddingHorizontal: space(3), borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
+  offerBtnDisabled: { opacity: 0.5 },
+  offerBtnPrimary: { backgroundColor: colors.navy },
+  offerBtnPrimaryText: { fontFamily: fonts.bold, fontSize: 12, color: colors.cream },
+  offerBtnGhost: { borderWidth: 1, borderColor: colors.line, backgroundColor: colors.card },
+  offerBtnGhostText: { fontFamily: fonts.bold, fontSize: 12, color: colors.navy },
+  offerBtnDanger: { borderWidth: 1, borderColor: colors.danger },
+  offerBtnDangerText: { fontFamily: fonts.bold, fontSize: 12, color: colors.danger },
+  counterBox: { marginTop: space(2) },
+  counterInput: {
+    borderWidth: 1,
+    borderColor: colors.line,
+    borderRadius: radius.sm,
+    paddingHorizontal: space(3),
+    paddingVertical: space(2),
+    fontFamily: fonts.medium,
+    fontSize: 13,
+    color: colors.ink,
+    textAlign: 'right',
+    minHeight: 42,
+    backgroundColor: colors.card,
+  },
+  offerComposer: {
+    flex: 1,
+    gap: space(2),
+  },
+  offerComposerRow: { flexDirection: 'row', gap: space(2) },
+  offerComposerBtn: { flex: 1 },
 });

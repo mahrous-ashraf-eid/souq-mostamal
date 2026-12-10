@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useState } from 'react';
 import { api, formatPrice, timeAgo } from '../api.js';
+import { n as fmtNum } from '../format.js';
 import { UserCtx, MetaCtx } from '../App.jsx';
 import { ListingCard, Stars, TrustBadge, VerifiedBadge, Avatar, Spinner, Modal, toast, nav , imgErr} from '../ui.jsx';
 import { useLang, catName, govName, condName, REPORT_REASONS_AR, REPORT_REASONS_EN } from '../i18n.jsx';
@@ -76,7 +77,11 @@ export default function Listing({ id }) {
       await api(`/api/listings/${d.id}/offers`, { method: 'POST', body: { amount: Number(offerAmt), note: offerNote } });
       toast(t('ld.offer.sent'));
       setOfferOpen(false); setOfferAmt(''); setOfferNote('');
-    } catch (e) { toast(e.data?.error === 'you already have a pending offer' ? t('ld.offer.dup') : t('ld.err'), true); }
+    } catch (e) {
+      if (e.data?.error === 'you already have a pending offer') return toast(t('ld.offer.dup'), true);
+      if (e.data?.error === 'listing not active') return toast(t('ld.offer.gone'), true);
+      toast(t('ld.err'), true);
+    }
   };
 
   const sendReport = async () => {
@@ -84,7 +89,15 @@ export default function Listing({ id }) {
       await api('/api/reports', { method: 'POST', body: { listing_id: d.id, reported_user_id: d.seller.id, reason, details } });
       toast(t('ld.report.sent'));
       setReportOpen(false);
-    } catch (e) { if (e.status === 401) needLogin(); else toast(t('ld.err'), true); }
+    } catch (e) {
+      if (e.status === 401) return needLogin();
+      // Say which wall was hit. A generic «حصل خطأ» leaves the person pressing send again on a case
+      // the team already has, or on an ad that no longer exists.
+      if (e.status === 404) { toast(t('ld.report.gone'), true); setReportOpen(false); return; }
+      if (e.status === 409) { toast(t('ld.report.dup'), true); setReportOpen(false); return; }
+      if (e.status === 429) { toast(t('ld.report.many'), true); setReportOpen(false); return; }
+      toast(t('ld.err'), true);
+    }
   };
 
   const sendRating = async () => {
@@ -92,12 +105,23 @@ export default function Listing({ id }) {
       await api('/api/ratings', { method: 'POST', body: { ratee_id: d.seller.id, listing_id: d.id, stars, comment: rateComment } });
       toast(t('ld.rate.thanks'));
       setRateOpen(false); load();
-    } catch (e) { toast(e.status === 409 ? t('ld.rate.dup') : t('ld.err'), true); }
+    } catch (e) {
+      if (e.status === 409) return toast(t('ld.rate.dup'), true);
+      if (e.status === 403) return toast(t('ld.rate.noDeal'), true);
+      toast(t('ld.err'), true);
+    }
   };
 
   const markSold = async () => {
-    try { await api(`/api/listings/${d.id}/sold`, { method: 'POST' }); toast(t('ld.sold.done')); load(); }
-    catch { toast(t('ld.err'), true); }
+    try {
+      const r = await api(`/api/listings/${d.id}/sold`, { method: 'POST', body: { expected_cycle: d.sale_cycle ?? null } });
+      if (r?.already) { toast(t('my.alreadySold'), true); load(); return; }
+      toast(t('ld.sold.done')); load();
+    }
+    catch (e) {
+      if (e.status === 409) { toast(t('my.stale'), true); load(); return; }
+      toast(t('ld.err'), true);
+    }
   };
   const feature = async () => {
     try { await api(`/api/listings/${d.id}/feature`, { method: 'POST' }); toast(t('ld.feature.done')); load(); }
@@ -139,7 +163,7 @@ export default function Listing({ id }) {
                   {rows.map(fl => (
                     <tr key={fl.key}>
                       <td>{lang === 'ar' ? fl.label : (fl.en || fl.label)}</td>
-                      <td><b>{fl.type === 'number' ? Number(d.attrs[fl.key]).toLocaleString(lang === 'ar' ? 'ar-EG' : 'en-US') : String(d.attrs[fl.key])}</b></td>
+                      <td><b>{fl.type === 'number' ? fmtNum(d.attrs[fl.key], lang) : String(d.attrs[fl.key])}</b></td>
                     </tr>
                   ))}
                 </tbody></table>

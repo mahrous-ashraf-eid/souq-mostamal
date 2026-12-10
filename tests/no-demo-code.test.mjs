@@ -5,11 +5,10 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { freePort } from './free-port.mjs';
+import { spawnServerOnce } from '../test/helpers/free-port.mjs';
 
 const ROOT = process.cwd();
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souq-nodemo-'));
-const port = await freePort();  // the OS picks a free port; a random range collided
 const env = {
   ...process.env,
   SOUQ_DB: path.join(dir, 'souq.db'),
@@ -23,8 +22,9 @@ delete env.SOUQ_DEMO_CODES;      // the default is what is under test
 delete env.NODE_ENV;
 
 let pass = 0, fail = 0;
-const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
-const base = `http://127.0.0.1:${port}`;
+import gate from '../test/helpers/assert.cjs';
+const ok = gate.assertion; // counted here, so the number is emitted by the same call that decided it
+let base = ''; // set by spawnServerOnce below
 const call = async (p, m = 'GET', b) => {
   const headers = b ? { 'Content-Type': 'application/json' } : {};
   const r = await fetch(base + p, { method: m, headers, body: b ? JSON.stringify(b) : undefined });
@@ -32,17 +32,15 @@ const call = async (p, m = 'GET', b) => {
   return { s: r.status, j };
 };
 
-const server = spawn(process.execPath, ['--no-warnings', 'server/index.js'], { cwd: ROOT, env: { ...env, PORT: String(port) }, stdio: 'ignore' });
+// spawnServerOnce instead of a bare spawn: free port from the OS, stderr kept, and the child proves it
+// is the one answering through the SOUQ_BOOT_ID it was started with. A foreign server on the port used
+// to be able to answer this script, and a broken copy still read green against it.
+const { child: server, base: ownedBase, stderr } = await spawnServerOnce({ spawn, env, cwd: ROOT });
+base = ownedBase;
 const stop = () => { try { server.kill(); } catch { } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 try {
-  let up = false;
-  for (let i = 0; i < 60; i++) {
-    try { const r = await fetch(base + '/api/listings'); if (r.status > 0) { up = true; break; } } catch { }
-    await sleep(250);
-  }
-  if (!up) { console.log('FAIL server did not start'); process.exit(1); }
 
   const phone = '0129' + String(Date.now()).slice(-7);
 
@@ -66,5 +64,12 @@ try {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { }
 }
 
-console.log(`no-demo-code: ${pass} passed, ${fail} failed`);
+// the old hand-typed counter line is gone: the helper prints the numbers it counted
+// Exactly one report, and that is a rule rather than tidiness: the gate rejects a second canonical line
+// because two of them would let the first decide the verdict while a reader sees the last. This file
+// called it twice - the second call was a copy that survived an edit - and the gate read it as
+// "printed 2 canonical SUMMARY lines, expected exactly one". The fix is here, not in the rule.
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+gate.report();
 process.exit(fail ? 1 : 0);

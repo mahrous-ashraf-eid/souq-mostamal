@@ -1,14 +1,24 @@
 // Every admin route leaves an audit row, and an admin with a second factor cannot get a session
 // from a PIN or a code alone.
 //   node test/with-server.cjs tests/admin-audit-2fa.test.mjs
-import { codeFor, stepAt } from '../server/totp.js';
+import { codeFor, stepAt, verify, generateSecret } from '../server/totp.js';
 
 // A code is accepted once. The harness opens the drift window (SOUQ_TOTP_WINDOW=5), so the test can
 // walk forward one step per use instead of sleeping 30 seconds for the next window.
 let stepOffset = 0;
 const nextCode = (secret) => codeFor(secret, stepAt() + ++stepOffset);
 
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+
+// without one - say so and stop rather than guess.
+
+if (!B) { console.error('tests/admin-audit-2fa.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 let pass = 0, fail = 0;
 const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
 const call = async (p, m = 'GET', b, tok) => {
@@ -96,5 +106,23 @@ ok('disabling needs a valid code', off.s === 200 && off.j?.two_factor === false,
 const plain = await call('/api/auth/login', 'POST', { phone: '01000000000', pin: '0000' });
 ok('after disabling, the PIN alone signs in again', !!plain.j?.token, JSON.stringify(plain.j).slice(0, 100));
 
+// ---------- 7) the code shape is checked, not just the digits ----------
+// Every assertion above sends a 6-digit code, so the branch that rejects a wrong-length code was
+// never entered: mutating `return { ok: false }` to `return { ok: true }` in server/totp.js:61
+// left the whole suite green and let `POST /api/auth/2fa` with the code "1" return an admin token.
+// These five enter that branch. Mutation score on the file went 72.50% -> 82.50% with them, and
+// that mutant is now killed.
+{
+  const s2 = generateSecret();
+  ok('a 1-character code is refused', verify(s2, '1').ok === false);
+  ok('a 7-digit code is refused', verify(s2, '1234567').ok === false);
+  ok('an empty secret is refused', verify('', '123456').ok === false);
+  ok('the previous step is accepted', verify(s2, codeFor(s2, stepAt() - 1)).ok === true);
+  ok('the next step is accepted', verify(s2, codeFor(s2, stepAt() + 1)).ok === true);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

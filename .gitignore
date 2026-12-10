@@ -44,3 +44,19 @@ mobile/rn/node_modules/
 mobile/rn/.expo/
 mobile/rn/dist/
 mobile/rn/expo-env.d.ts
+
+# Expo app: local env and build artifacts
+mobile/rn/.env
+mobile/rn/.env.*
+!mobile/rn/.env.example
+mobile/rn/android/.gradle/
+mobile/rn/android/app/build/
+mobile/rn/ios/Pods/
+mobile/rn/.cache/
+
+# local scratch scripts (screenshot/font/subset helpers) kept out of the repo
+.metrics.mjs
+.mkfonts.py
+.shots01.mjs
+.shots02.mjs
+.subset.py

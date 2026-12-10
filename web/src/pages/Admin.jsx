@@ -60,8 +60,13 @@ function Stats({ go }) {
         <div className="stat"><div className="v">{d.users_7d ?? 0}</div><div className="k"><Icon n="plus" size="1em" /> {t('ad.k.users7')}</div></div>
         <div className="stat"><div className="v">{d.listings_7d ?? 0}</div><div className="k"><Icon n="sparkles" size="1em" /> {t('ad.k.listings7')}</div></div>
         <div className="stat"><div className="v">{d.listings_hidden ?? 0}</div><div className="k"><Icon n="ban" size="1em" /> {t('ad.k.hidden')}</div></div>
+        {/* A deleted ad and a hidden one are different questions: hidden is waiting on a person,
+            deleted is finished. They get their own card, and the sum lives on its own line so nobody
+            has to add three numbers in their head to answer "how much is off the feed". */}
+        <div className="stat"><div className="v">{d.listings_deleted ?? 0}</div><div className="k"><Icon n="trash" size="1em" /> {t('ad.k.deleted')}</div></div>
         <div className="stat"><div className="v">{d.verified_users ?? 0}</div><div className="k"><Icon n="check" size="1em" /> {t('ad.k.verified')}</div></div>
       </div>
+      <p className="off-feed-total">{t('ad.offFeed', { n: d.listings_off_feed ?? 0 })}</p>
       {(d.reports_open > 0 || d.flagged_open > 0) && (
         <div className="panel attention" role="status">
           <b>{t('ad.attention')}</b>{' '}

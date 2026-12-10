@@ -48,14 +48,20 @@ export function createBudget({ dailyCapEgp = 100, costPerMessageEgp = 0.6, limit
   const snapshot = () => {
     const since = now() - 24 * 3600 * 1000;
     const live = rows(since);
-    const spend = live.reduce((sum, s) => sum + Number(s.cost || 0), 0);
+    // Summed in piastres, not pounds. 0.6 added 167 times is not 100.2 in binary floating point, and this
+    // number decides whether money leaves the account: a spend of 99.99999999999999 against a cap of 100
+    // lets one more message out. Every cost is converted to an integer paisa before it is added, and the
+    // cap and the alert thresholds are compared as integers too, so the cap and the alerts cannot disagree
+    // about where they are.
+    const spendMinor = live.reduce((sum, s) => sum + Math.round(Number(s.cost || 0) * 100), 0);
+    const capMinor = Math.round(dailyCapEgp * 100);
     const people = new Set(live.map((s) => s.to)).size;
-    return { count: live.length, people, spend: Math.round(spend * 100) / 100, cap: dailyCapEgp, limit24h, ratio: dailyCapEgp > 0 ? spend / dailyCapEgp : 1 };
+    return { count: live.length, people, spend: spendMinor / 100, spend_minor: spendMinor, cap: dailyCapEgp, cap_minor: capMinor, limit24h, ratio: capMinor > 0 ? spendMinor / capMinor : 1 };
   };
 
   function canSend() {
     const s = snapshot();
-    if (s.spend >= dailyCapEgp) return { ok: false, reason: 'daily_spend_cap', ...s };
+    if (s.spend_minor >= s.cap_minor) return { ok: false, reason: 'daily_spend_cap', ...s };
     if (s.people >= limit24h) return { ok: false, reason: 'daily_people_cap', ...s };
     return { ok: true, ...s };
   }

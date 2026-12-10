@@ -4,8 +4,9 @@ import { Platform } from 'react-native';
 import {
   ApiError,
   getRefreshToken,
+  getAuthToken,
+  onSessionUnverified,
   onTokens,
-  refreshSession,
   setRefreshToken,
   fetchMe,
   otpConfirm as apiOtpConfirm,
@@ -18,6 +19,15 @@ import {
   type AuthUser,
   type OtpStart,
 } from './api';
+import {
+  adoptSession,
+  beginSessionChange,
+  forgetSession,
+  persistRotatedTokens,
+  restoreSession,
+  sessionGeneration,
+  type SessionStore,
+} from './session';
 
 const TOKEN_KEY = 'souq_session_token';
 const PHONE_KEY = 'souq_session_phone';
@@ -58,6 +68,15 @@ export const refreshStore = kv(REFRESH_KEY);
 type AuthContextValue = {
   ready: boolean;
   user: AuthUser | null;
+  // A stored session whose server could not confirm it. There is no user in this state: nothing private
+  // is rendered and no action is unlocked, but the credentials are still on the device, so `retry` can
+  // restore the session without a new code.
+  unverified: boolean;
+  // A session that WAS verified and whose next call was refused without the renewal being verifiable. The
+  // person is still signed in as far as the app knows, but private data is hidden and private actions are off
+  // until a retry confirms the session. An ordinary network error never raises this.
+  stale: boolean;
+  retry: () => Promise<void>;
   signIn: (phone: string, pin: string) => Promise<AuthUser>;
   signUp: (name: string, phone: string, pin: string) => Promise<AuthUser>;
   signOut: () => Promise<void>;
@@ -76,53 +95,78 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [phone, setPhone] = useState<string | null>(null);
+  const [unverified, setUnverified] = useState(false);
+  const [stale, setStale] = useState(false);
+  // The three stores as one object: src/session.ts decides from this shape, and the keychain/localStorage
+  // choice stays here where the platform is known.
+  const store: SessionStore = useMemo(() => ({ token: tokenStore, refresh: refreshStore, phone: phoneStore }), []);
 
   const adopt = useCallback(async (token: string, nextUser: AuthUser, nextPhone?: string, nextRefresh?: string) => {
+    // A fresh sign-in is a new session: the generation moves first (inside adoptSession), so a startup check
+    // or an exchange still in flight is stale from this instant and applies nothing, even if the keychain
+    // writes below take a while.
     setAuthToken(token, nextRefresh ?? null);
-    await tokenStore.set(token);
-    if (nextRefresh) {
-      setRefreshToken(nextRefresh);
-      await refreshStore.set(nextRefresh);
-    }
-    if (nextPhone) {
-      setPhone(nextPhone);
-      await phoneStore.set(nextPhone);
-    }
+    if (nextRefresh) setRefreshToken(nextRefresh);
+    await adoptSession(store, { token, refresh: nextRefresh ?? null, phone: nextPhone ?? null });
+    if (nextPhone) setPhone(nextPhone);
+    // A fresh sign-in is a confirmed session by definition: whatever the startup check could not verify is
+    // no longer in question.
+    setUnverified(false);
+    setStale(false);
     setUser(nextUser);
-  }, []);
+  }, [store]);
 
   // A rotated refresh token is written to the keychain immediately: if the app is killed between
   // the exchange and the write, the old token is already burned on the server.
   useEffect(() => {
-    onTokens(({ token, refresh_token }) => {
-      tokenStore.set(token).catch(() => {});
-      refreshStore.set(refresh_token).catch(() => {});
-    });
+    // api.ts has already put the pair in memory; this writes the same pair to the keychain so a killed app
+    // comes back with the token that is actually live.
+    onTokens(persistRotatedTokens(store, getRefreshToken, getAuthToken));
     return () => onTokens(null);
+  }, [store]);
+
+  // The api tells us when a call was refused and the renewal could not be verified. That is not a sign-out and
+  // not an ordinary connectivity error: it is "we do not know", so private data comes off the screen until a
+  // retry confirms the session again. The credentials stay exactly where they are.
+  useEffect(() => {
+    onSessionUnverified(() => setStale(true));
+    return () => onSessionUnverified(null);
   }, []);
 
-  // Auto sign-in: a stored token is used once to confirm it is still valid.
+  // Auto sign-in: a stored token is used once to ask the server who it belongs to. The decision lives in
+  // src/session.ts so it can be driven without a renderer: a server that cannot be reached (offline, 503,
+  // a failed refresh) keeps the credentials and shows a retry, and only an explicit 401/403 clears them.
+  // Nothing is unlocked from a session nobody confirmed: `user` stays null in the unverified state.
+  const restore = useCallback(async () => {
+    const mine = sessionGeneration();
+    const r = await restoreSession({
+      store,
+      setTokens: (token, refresh) => {
+        setAuthToken(token, refresh);
+        if (refresh) setRefreshToken(refresh);
+      },
+      fetchMe,
+    });
+    // A sign-out or another sign-in happened while this was in flight: apply nothing, whatever came back.
+    if (r.kind === 'superseded' || mine !== sessionGeneration()) return;
+    if (r.kind === 'authenticated') {
+      setUser(r.user);
+      setPhone(r.phone);
+      setUnverified(false);
+      setStale(false);
+      return;
+    }
+    setUser(null);
+    setPhone(null);
+    setUnverified(r.kind === 'unverified');
+    setStale(r.kind === 'unverified');
+  }, [store]);
+
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const token = await tokenStore.get();
-        const stored = await refreshStore.get();
-        if (!token && !stored) return;
-        setAuthToken(token, stored);
-        if (stored) setRefreshToken(stored);
-        // fetchMe refreshes silently on a 401, so an expired access token is not a sign-out
-        const me = await fetchMe();
-        const storedPhone = await phoneStore.get();
-        if (alive) {
-          setUser(me);
-          if (storedPhone) setPhone(storedPhone);
-        }
-      } catch {
-        setAuthToken(null);
-        setRefreshToken(null);
-        await tokenStore.clear();
-        await refreshStore.clear();
+        await restore();
       } finally {
         if (alive) setReady(true);
       }
@@ -130,7 +174,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [restore]);
 
   const signIn = useCallback(
     async (phone: string, pin: string) => {
@@ -150,25 +194,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [adopt],
   );
 
+  // Signing out is the one thing that always wins: the server may already have ended the session, or not
+  // be reachable at all, and the device still forgets it - the tokens, the phone, and the user object every
+  // screen reads. The refresh token travels with the call (see api.signOut) so the server revokes it too.
   const signOut = useCallback(async () => {
+    // The session is over from this instant, before the server call: a startup check or an exchange still in
+    // flight is about a session that no longer exists and must not apply its answer to the screen.
+    beginSessionChange();
     try {
       await apiSignOut();
     } catch (e) {
-      // the session may already be gone on the server; either way the app forgets it
-      if (!(e instanceof ApiError) || e.status !== 401) throw e;
+      const status = e instanceof ApiError ? e.status : 0;
+      // 401: already gone. 0: the server could not be reached. 5xx: the server failed. All three leave the
+      // local session cleared below; anything else is a real error and is surfaced.
+      if (status !== 401 && status !== 0 && status < 500) throw e;
     } finally {
       setAuthToken(null);
       setRefreshToken(null);
-      await tokenStore.clear();
-      await refreshStore.clear();
-      await phoneStore.clear();
+      await forgetSession(store);
       setPhone(null);
       setUser(null);
+      setUnverified(false);
+      setStale(false);
     }
-  }, []);
+  }, [store]);
 
   const refresh = useCallback(async () => {
+    const mine = sessionGeneration();
     const me = await fetchMe();
+    // Another account signed in, or this one signed out, while the call was in flight: the answer is about a
+    // session that is gone, so it is not painted.
+    if (mine !== sessionGeneration()) return;
     setUser(me);
   }, []);
 
@@ -195,9 +251,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser((u) => (u ? { ...u, name: r.name } : u));
   }, []);
 
+  const retry = useCallback(async () => {
+    await restore();
+  }, [restore]);
+
   const value = useMemo(
-    () => ({ ready, user, phone, signIn, signUp, signOut, refresh, markVerified, startOtp, confirmOtp, setName, needsName }),
-    [ready, user, phone, signIn, signUp, signOut, refresh, markVerified, startOtp, confirmOtp, setName, needsName],
+    () => ({ ready, user, phone, unverified, stale, retry, signIn, signUp, signOut, refresh, markVerified, startOtp, confirmOtp, setName, needsName }),
+    [ready, user, phone, unverified, stale, retry, signIn, signUp, signOut, refresh, markVerified, startOtp, confirmOtp, setName, needsName],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

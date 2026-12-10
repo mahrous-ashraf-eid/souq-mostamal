@@ -31,7 +31,7 @@ export function retentionConfig() {
 const iso = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
 
 // Mark an account deleted. The rows stay for the grace window; listings stop being visible at once
-// because their status moves to 'hidden', which every read path already excludes.
+// because their status moves to 'deleted', which every read path already excludes.
 export function softDeleteUser(db, userId, { now = Date.now(), config = retentionConfig() } = {}) {
   const at = iso(now);
   const tx = db.transaction(() => {
@@ -39,7 +39,7 @@ export function softDeleteUser(db, userId, { now = Date.now(), config = retentio
     if (!user) return { ok: false, reason: 'not_found' };
     db.prepare('UPDATE users SET deleted_at=?, name=?, phone=? WHERE id=?')
       .run(at, 'مستخدم محذوف', `deleted:${userId}:${now}`, userId);
-    const listings = db.prepare("UPDATE listings SET status='hidden', deleted_at=? WHERE user_id=? AND deleted_at IS NULL").run(at, userId);
+    const listings = db.prepare("UPDATE listings SET status='deleted', deleted_at=? WHERE user_id=? AND deleted_at IS NULL").run(at, userId);
     const sessions = db.prepare('DELETE FROM sessions WHERE user_id=?').run(userId);
     const tokens = db.prepare('UPDATE refresh_tokens SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL').run(now, userId);
     return { ok: true, deleted_at: at, listings_hidden: listings.changes, sessions_ended: sessions.changes, tokens_revoked: tokens.changes, purge_after: iso(now + config.userGraceDays * DAY) };
@@ -49,7 +49,7 @@ export function softDeleteUser(db, userId, { now = Date.now(), config = retentio
 
 export function softDeleteListing(db, listingId, { now = Date.now(), config = retentionConfig() } = {}) {
   const at = iso(now);
-  const r = db.prepare("UPDATE listings SET status='hidden', deleted_at=? WHERE id=? AND deleted_at IS NULL").run(at, listingId);
+  const r = db.prepare("UPDATE listings SET status='deleted', deleted_at=? WHERE id=? AND deleted_at IS NULL").run(at, listingId);
   if (!r.changes) return { ok: false, reason: 'not_found' };
   return { ok: true, deleted_at: at, purge_after: iso(now + config.hiddenListingDays * DAY) };
 }

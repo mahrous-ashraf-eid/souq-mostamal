@@ -1,7 +1,12 @@
 // Mobile API: phone verification over a swappable SMS provider, multipart uploads, the live
 // channel (SSE) with resume, read pointers, and device registration.
 //   node test/with-server.cjs tests/mobile-api.test.mjs
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!B) { console.error('tests/mobile-api.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 const step = (m) => console.log('· ' + m);
 const MOCK = process.env.SOUQ_TEST_SMS_MOCK || '';
 let pass = 0, fail = 0;
@@ -47,9 +52,13 @@ const v1 = await call('/api/me/verify/start', 'POST', null, seller.token);
 ok('verify/start reports the SMS actually left', v1.j && v1.j.delivered === true, JSON.stringify(v1.j));
 ok('the code has a 10 minute life', v1.j && v1.j.expires_in_seconds === 600, JSON.stringify(v1.j));
 step('mock ' + MOCK);
-const sent = MOCK ? await (await fetch(`${MOCK}/sms/last?to=${seller.phone}`, { signal: AbortSignal.timeout(4000) })).json() : {};
+// Asked WITHOUT a `to` filter on purpose. The mock's /sms/last?to=X answers the last message for X, so
+// querying with the number we then compare against made the assertion a tautology: it read back the
+// filter it had just sent. QA broke the recipient and the check still passed. Reading the provider's last
+// message unfiltered is what makes the recorded recipient the thing that decides pass or fail.
+const sent = MOCK ? await (await fetch(`${MOCK}/sms/last`, { signal: AbortSignal.timeout(4000) })).json() : {};
 const realCode = codeOf(sent.text);
-ok('the provider received a code for that number', /^\d{4}$/.test(realCode), JSON.stringify(sent));
+ok('the provider received a code for that number', /^\d{4}$/.test(realCode) && sent.to === seller.phone, `to=${sent.to} expected=${seller.phone} code=${realCode}`);
 const wrong = await call('/api/me/verify/confirm', 'POST', { code: realCode === '1234' ? '9999' : '1234' }, seller.token);
 ok('a wrong code is refused', wrong.s === 400, wrong.s);
 const good = await call('/api/me/verify/confirm', 'POST', { code: realCode }, seller.token);
@@ -82,8 +91,13 @@ const chatUp = await post(PNG, 'chat.png', 'image/png', buyer.token, '?kind=chat
 ok('chat media upload goes to the private chat folder', chatUp.s === 201 && (chatUp.j?.files?.[0]?.url || '').startsWith('/chat-media/'), JSON.stringify(chatUp.j));
 const html = await post(Buffer.from('<html><script>alert(1)</script></html>'), 'x.png', 'image/png', seller.token);
 ok('a non-image is refused', html.s === 400, html.s);
-const huge = await post(Buffer.concat([PNG, Buffer.alloc(3 * 1024 * 1024)]), 'big.png', 'image/png', seller.token);
+// The cap is 10MB (a phone photo); a 3MB file is a normal photo and must go through, so the oversized
+// case has to be built above the real ceiling or it stops testing anything.
+const phoneUp = await post(Buffer.concat([PNG, Buffer.alloc(4 * 1024 * 1024)]), 'photo.png', 'image/png', seller.token);
+ok('a 4 MB file is no longer refused as oversized', phoneUp.s === 201, `${phoneUp.s} ${JSON.stringify(phoneUp.j).slice(0, 80)}`);
+const huge = await post(Buffer.concat([PNG, Buffer.alloc(11 * 1024 * 1024)]), 'big.png', 'image/png', seller.token);
 ok('an oversized file is refused', huge.s === 413, huge.s);
+ok('the refusal names the 10 MB cap', huge.j?.max_bytes === 10 * 1024 * 1024, String(huge.j?.max_bytes));
 const anon = await post(PNG, 'a.png', 'image/png', null);
 ok('upload needs a token', anon.s === 401, anon.s);
 const jsonPost = await call('/api/uploads', 'POST', { image: 'x' }, seller.token);
@@ -153,7 +167,37 @@ step('status');
 // ---------- 6) what the app can rely on ----------
 const st = await call('/api/mobile/status', 'GET', null, buyer.token);
 ok('status reports the configured pieces', st.s === 200 && st.j.live_channel === 'sse' && st.j.sms_configured === true && st.j.push_configured === false, JSON.stringify(st.j));
-ok('status documents the upload contract', st.j.uploads?.endpoint === '/api/uploads' && st.j.uploads?.max_bytes === 2097152, JSON.stringify(st.j.uploads));
+// A supervisor's healthcheck has to answer while the process is alive. If the route touches the database,
+// a slow or locked file makes a healthy server look dead and the supervisor restarts it in a loop.
+const health = await fetch(B + '/api/health');
+const healthBody = await health.json().catch(() => null);
+ok('the health endpoint answers without a token', health.status === 200, String(health.status));
+ok('and it reports ok with an uptime', healthBody?.ok === true && typeof healthBody?.uptime === 'number', JSON.stringify(healthBody));
+// The DB-unavailable variant cannot be built here: the server refuses to boot without a writable database,
+// so there is no live process to ask. What can be checked is that the handler never reaches for it.
+const idxSrc = (await import('node:fs')).readFileSync(new URL('../server/index.js', import.meta.url), 'utf8');
+// One line was not the handler. The body runs from the app.get line to its closing `});`, and that
+// whole body is what the label promises to be free of db/fs calls.
+// The handler is a one-liner today (`app.get('/api/health', (req, res) => res.json({...}));`), so the
+// body is captured by matching the parens of the app.get call, not by hunting for a closing `});` line:
+// the first attempt captured 11 lines and ran into the next handler, which is a different bug.
+const hAt = idxSrc.indexOf("app.get('/api/health'");
+const hOpen = hAt < 0 ? -1 : idxSrc.indexOf('(', hAt + 'app.get'.length);
+let hClose = -1;
+if (hOpen >= 0) {
+  let depth = 0;
+  for (let i = hOpen; i < idxSrc.length; i++) {
+    if (idxSrc[i] === '(') depth++;
+    else if (idxSrc[i] === ')') { depth--; if (depth === 0) { hClose = i; break; } }
+  }
+}
+const healthHandlerSrc = hClose < 0 ? '' : idxSrc.slice(hAt, hClose + 1);
+ok('the health handler does not touch the database or the disk', healthHandlerSrc.length > 20 && !/\bdb\.|\bfs\.|getSetting/.test(healthHandlerSrc), `${healthHandlerSrc.replace(/\s+/g, ' ').slice(0, 160)}`);
+
+ok('status documents the upload contract', st.j.uploads?.endpoint === '/api/uploads' && st.j.uploads?.max_bytes === 10 * 1024 * 1024, JSON.stringify(st.j.uploads));
 
 console.log(`${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

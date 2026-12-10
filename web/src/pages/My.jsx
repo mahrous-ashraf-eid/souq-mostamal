@@ -147,9 +147,27 @@ function MyListings() {
   if (data === null) return <Spinner />;
   if (data.length === 0) return <Empty icon="🏷️" text={t('my.emptyListings')} />;
 
-  const act = async (id, action, msg) => {
-    try { await api(`/api/listings/${id}/${action}`, { method: 'POST' }); toast(msg); load(); }
-    catch { toast(t('ld.err'), true); }
+  const act = async (l, action, msg) => {
+    const id = l.id;
+    // Send the cycle this page is looking at. Without it a page that sat open across a repost cannot be
+    // told apart from a real action, and the server falls back to the status guards.
+    const body = (action === 'sold' || action === 'repost') ? { expected_cycle: l.sale_cycle ?? null } : undefined;
+    try {
+      const r = await api(`/api/listings/${id}/${action}`, { method: 'POST', body });
+      // a repeat of «اتباع» on an ad another tab already sold: the server answers with the sale it already
+      // has, so say that instead of claiming a fresh sale
+      if (action === 'sold' && r?.already) { toast(t('my.alreadySold'), true); load(); return; }
+      toast(msg); load();
+    }
+    catch (e) {
+      // the page can be older than the ad: say which wall was hit instead of a generic «حصل خطأ»
+      if (e.status === 404) { toast(t('my.gone'), true); load(); return; }
+      if (e.status === 400 && e.data?.error === 'already sold') { toast(t('my.alreadySold'), true); load(); return; }
+      // the page is older than the ad it is acting on: say so and reload instead of a generic error
+      if (e.status === 409) { toast(t('my.stale'), true); load(); return; }
+      if (e.status === 403 && e.data?.error === 'under moderation') { toast(t('my.underModeration'), true); load(); return; }
+      toast(t('ld.err'), true);
+    }
   };
   const dup = async (id) => {
     try { const r = await api(`/api/listings/${id}/duplicate`, { method: 'POST' }); toast(t('my.dupDone')); nav(`/post/${r.id}`); }
@@ -158,7 +176,7 @@ function MyListings() {
   const del = async (id) => {
     if (!confirm(t('my.confirmDelete'))) return;
     try { await api(`/api/listings/${id}`, { method: 'DELETE' }); toast(t('my.deleted')); load(); }
-    catch { toast(t('ld.err'), true); }
+    catch (e) { toast(e.status === 404 ? t('my.gone') : t('ld.err'), true); if (e.status === 404) load(); }
   };
 
   return (
@@ -175,9 +193,9 @@ function MyListings() {
               <td>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <a className="btn btn-ghost btn-sm" href={`#/post/${l.id}`}>✏️</a>
-                  {l.status === 'active' && <button className="btn btn-ghost btn-sm" onClick={() => act(l.id, 'sold', t('my.toastSold'))}>{t('my.soldBtn')}</button>}
-                  {(l.status === 'sold' || l.status === 'hidden') && <button className="btn btn-ghost btn-sm" onClick={() => act(l.id, 'repost', t('my.toastRepost'))}>{t('my.repost')}</button>}
-                  {l.status === 'active' && !l.featured && <button className="btn btn-ghost btn-sm" onClick={() => act(l.id, 'feature', t('my.toastFeature'))}>{t('my.featureBtn')}</button>}
+                  {l.status === 'active' && <button className="btn btn-ghost btn-sm" onClick={() => act(l, 'sold', t('my.toastSold'))}>{t('my.soldBtn')}</button>}
+                  {l.status === 'sold' && <button className="btn btn-ghost btn-sm" onClick={() => act(l, 'repost', t('my.toastRepost'))}>{t('my.repost')}</button>}
+                  {l.status === 'active' && !l.featured && <button className="btn btn-ghost btn-sm" onClick={() => act(l, 'feature', t('my.toastFeature'))}>{t('my.featureBtn')}</button>}
                   <button className="btn btn-ghost btn-sm" title={t('my.dupTitle')} onClick={() => dup(l.id)}>📄+</button>
                   <button className="btn btn-danger btn-sm" onClick={() => del(l.id)}>🗑️</button>
                 </div>
@@ -200,9 +218,17 @@ function MyOffers({ me }) {
   if (data.length === 0) return <Empty icon="🤝" text={t('my.emptyOffers')} />;
   const shown = roleF === 'all' ? data : data.filter(o => o.role === roleF);
 
+  // the server answers with codes; a person needs the sentence, not the code
+  const offerErr = (e) => ({
+    'listing not active': t('my.offerGone'),
+    'offer already answered': t('my.offerAnswered'),
+    'offer is not an accepted deal': t('my.confirmNotDeal'),
+    'already confirmed': t('my.confirmDone'),
+    'only the buyer confirms receipt': t('my.confirmBuyerOnly'),
+  }[e.data?.error] || t('ld.err'));
   const respond = async (id, action, extra = {}) => {
     try { await api(`/api/offers/${id}/respond`, { method: 'POST', body: { action, ...extra } }); toast(t('my.respondDone')); load(); }
-    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+    catch (e) { toast(offerErr(e), true); load(); }
   };
   const counter = (id) => {
     const v = prompt(t('ch.counterPrompt'));
@@ -210,7 +236,7 @@ function MyOffers({ me }) {
   };
   const confirmReceipt = async (id) => {
     try { await api(`/api/offers/${id}/confirm`, { method: 'POST', body: {} }); toast(t('hand.confirmed')); load(); }
-    catch (e) { toast(e.data?.error || t('ld.err'), true); }
+    catch (e) { toast(offerErr(e), true); load(); }
   };
 
   return (
@@ -234,17 +260,34 @@ function MyOffers({ me }) {
               <td data-label={t('my.th.fromto')}>{o.role === 'seller' ? t('my.from', { name: o.other_party?.name }) : t('my.to', { name: o.other_party?.name })}</td>
               <td data-label={t('my.th.status')}><span className={`offer-status ${o.status}`}>{offerStatusLabel(o.status, lang)}</span></td>
               <td className="td-actions" data-label={t('my.th.actions')}>
-                {o.status === 'pending' && o.role === 'seller' && (
+                {!o.respondable && (
+                  <span style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('my.readOnly')}</span>
+                )}
+                {o.respondable && o.status === 'pending' && o.role === 'seller' && (
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <button className="btn btn-primary btn-sm" onClick={() => respond(o.id, 'accept')}>{t('ch.accept')}</button>
-                    <button className="btn btn-ghost btn-sm" onClick={() => counter(o.id)}>{t('ch.counterBtn')}</button>
+                    {o.actionable && <button className="btn btn-primary btn-sm" onClick={() => respond(o.id, 'accept')}>{t('ch.accept')}</button>}
+                    {o.actionable && <button className="btn btn-ghost btn-sm" onClick={() => counter(o.id)}>{t('ch.counterBtn')}</button>}
                     <button className="btn btn-danger btn-sm" onClick={() => respond(o.id, 'decline')}>{t('ch.decline')}</button>
                   </div>
                 )}
-                {o.status === 'pending' && o.role === 'buyer' && (
+                {o.respondable && o.status === 'pending' && o.role === 'buyer' && (
                   <button className="btn btn-ghost btn-sm" onClick={() => respond(o.id, 'withdraw')}>{t('ch.withdraw')}</button>
                 )}
-                {o.status === 'accepted' && o.role === 'buyer' && !o.buyer_confirmed_at && (
+                {/* The seller's counter is a proposal waiting on the buyer. Before the status existed this
+                    row was `pending` and the buyer saw a withdraw button - the one action that gives up their
+                    own offer - on a price they had never agreed to. */}
+                {o.respondable && o.status === 'counter_pending' && o.role === 'buyer' && (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {o.actionable && <button className="btn btn-primary btn-sm" onClick={() => respond(o.id, 'accept')}>{t('ch.agreeTo', { price: formatPrice(o.amount) })}</button>}
+                    <button className="btn btn-danger btn-sm" onClick={() => respond(o.id, 'decline')}>{t('ch.decline')}</button>
+                  </div>
+                )}
+                {o.status === 'counter_pending' && o.role === 'seller' && (
+                  <span style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('my.awaitingBuyer')}</span>
+                )}
+                {/* Confirming receipt is not an accept or a counter: the ad is SOLD by definition at this point, so
+                    it needs the current cycle, not a live ad. */}
+                {o.respondable && o.status === 'accepted' && o.role === 'buyer' && !o.buyer_confirmed_at && (
                   <button className="btn btn-primary btn-sm" onClick={() => confirmReceipt(o.id)}>{t('hand.confirmShort')}</button>
                 )}
                 {o.status === 'accepted' && !o.buyer_confirmed_at && o.role === 'seller' && (
@@ -281,10 +324,18 @@ function MyStats() {
   useEffect(() => { api('/api/my/analytics').then(setAn).catch(() => setAn(null)); }, []);
   if (d === null) return <Spinner />;
   const { totals, listings } = d;
-  if (listings.length === 0) return <Empty icon="📊" text={t('my.emptyStats')} />;
+  // A seller with nothing listed still has numbers worth reading: the sales that closed and the rent that
+  // came in do not disappear when the ads do. This used to `return <Empty/>` on this line, which took the
+  // whole revenue panel down with the listing list — so a new seller's stats tab showed "post an ad first"
+  // and nothing else, while /api/my/analytics had already answered 200 with the full body. The message
+  // stays; it no longer hides the money. Same gate, same loss, for a seller whose only ads were deleted.
+  const nothingListed = listings.length === 0;
   const maxViews = Math.max(1, ...listings.map(l => l.views));
   return (
     <>
+      {nothingListed && <Empty icon="📊" text={t('my.emptyStats')} />}
+      {!nothingListed && (
+      <>
       <div className="stats">
         <div className="stat"><div className="v">{totals.views}</div><div className="k">{t('my.stat.views')}</div></div>
         <div className="stat"><div className="v">{totals.favorites}</div><div className="k">{t('my.stat.favorites')}</div></div>
@@ -308,6 +359,8 @@ function MyStats() {
         ))}
         <p style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('my.tip')}</p>
       </div>
+      </>
+      )}
       {an && <AnalyticsPanels an={an} t={t} />}
     </>
   );
@@ -360,7 +413,21 @@ function AnalyticsPanels({ an, t }) {
         <div className="stats">
           <div className="stat"><div className="v">{r.sold_total ? formatPrice(r.sold_total) : '0'}</div><div className="k">{t('an.soldTotal')}</div></div>
           <div className="stat"><div className="v">{r.sold_count}</div><div className="k">{t('an.soldCount')}</div></div>
-          <div className="stat"><div className="v">{r.sold_avg ? formatPrice(r.sold_avg) : '0'}</div><div className="k">{t('an.soldAvg')}</div></div>
+          {/* A sale whose price was never recorded is counted and reported, never valued at the asking
+              price and never silently left out of the total: the seller sees the number and the reason
+              next to it. Drawn only when there is one, so a clean dashboard stays clean. */}
+          {/* The count of sales with no recorded price, and the reason it does not move the total, both
+              as text on the card. It used to be a `title=` on a card drawn exactly like every other one:
+              a phone has no hover, so the explanation could not be read at all, and the big 0 beside it
+              read as "I sold nothing" rather than "I sold something and the price is missing". */}
+          {Number(r.sold_unknown_price) > 0 && (
+            <div className="stat stat-warn">
+              <div className="v">{r.sold_unknown_price}</div>
+              <div className="k">غير مسجّل</div>
+              <div className="stat-note">مش داخل في الإجمالي</div>
+            </div>
+          )}
+          <div className="stat"><div className="v">{r.sold_avg ? formatPrice(r.sold_avg) : '—'}</div><div className="k">{t('an.soldAvg')}</div></div>
           <div className="stat"><div className="v">{r.rental_total ? formatPrice(r.rental_total) : '0'}</div><div className="k">{t('an.rentalTotal')}</div></div>
         </div>
         <p style={{ fontSize: '.78rem', color: 'var(--muted)', marginBottom: 0 }}>{t('an.rentalFrom', { n: String(r.rental_count) })}</p>

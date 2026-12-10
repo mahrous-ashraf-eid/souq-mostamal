@@ -1,10 +1,17 @@
 // End-to-end API test against a running server (default :3700).
-const BASE = process.env.BASE || 'http://localhost:3700';
+const BASE = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!BASE) { console.error('test/run.js needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 let pass = 0, fail = 0;
-const ok = (name, cond, extra = '') => {
-  if (cond) { pass++; console.log(`  ✓ ${name}`); }
-  else { fail++; console.log(`  ✗ ${name} ${extra}`); }
-};
+// Converted to the suite's assertion helper. This is an end-to-end API test file (not the harness - that is
+// test/with-server.cjs): it printed 337 check marks and a hand-typed SUMMARY line, and the harness gives a
+// line-printing entry a stated count of zero, so its floor could never be measured. Through the helper the
+// printed lines and the count come from the same call.
+import gate from './helpers/assert.cjs';
+const ok = (name, cond, extra = '') => gate.assertion(name, cond, extra === undefined ? '' : String(extra));
 const j = async (r) => { try { return await r.json(); } catch { return null; } };
 const call = async (method, path, body, token) => {
   const r = await fetch(BASE + path, {
@@ -214,7 +221,7 @@ const run = async () => {
   ok('image message accepted', r.status === 201);
   r = await call('GET', `/api/conversations/${cid}/messages`, null, sara);
   const imgMsg = r.data.messages.find(m => m.body.startsWith('/chat-media/'));
-  ok('image message stored as private media path', !!imgMsg && /^\/chat-media\/img-[a-z0-9-]+\.png$/.test(imgMsg.body));
+  ok('image message stored as private media path', !!imgMsg && /^\/chat-media\/img-[a-z0-9-]+\.webp$/.test(imgMsg.body), imgMsg && imgMsg.body);
   const mediaPath = imgMsg.body;
   const rawGet = async (path, token) => {
     const res = await fetch(BASE + path, { headers: token ? { Authorization: 'Bearer ' + token } : {} });
@@ -270,8 +277,17 @@ const run = async () => {
   ok('buyer cannot accept own offer 403', r.status === 403);
   r = await call('POST', `/api/offers/${oid}/respond`, { action: 'counter', counter_amount: 1300 }, ahmed);
   ok('seller counters', r.status === 200 && r.data.status === 'countered');
-  r = await call('POST', `/api/offers/${r.data.new_offer_id}/respond`, { action: 'accept' }, ahmed);
-  ok('seller accepts counter', r.status === 200 && r.data.status === 'accepted');
+  const counterId = r.data.new_offer_id;
+  // the counter is the seller's own proposal: the seller cannot accept it, and the refusal changes nothing
+  r = await call('POST', `/api/offers/${counterId}/respond`, { action: 'accept' }, ahmed);
+  ok('seller cannot accept their own counter 403', r.status === 403);
+  r = await call('GET', `/api/listings/${lid}`);
+  ok('refused self-accept leaves listing unsold', r.data.status !== 'sold');
+  r = await call('GET', '/api/my/offers', null, sara);
+  const stillPending = (r.data.offers || []).find((x) => x.id === counterId);
+  ok('refused self-accept leaves the counter counter_pending', !!stillPending && stillPending.status === 'counter_pending');
+  r = await call('POST', `/api/offers/${counterId}/respond`, { action: 'accept' }, sara);
+  ok('buyer accepts the seller counter', r.status === 200 && r.data.status === 'accepted');
   r = await call('GET', `/api/listings/${lid}`);
   ok('listing marked sold after accepted offer', r.data.status === 'sold');
   r = await call('POST', `/api/listings/${lid}/offers`, { amount: 900 }, stranger);
@@ -282,8 +298,12 @@ const run = async () => {
   ok('repost works', r.status === 200);
   r = await call('POST', `/api/listings/${lid}/sold`, null, ahmed);
   ok('mark sold', r.status === 200);
+  // A repeat of mark-sold is now a stable outcome rather than an error: it reports the sale that already exists
+  // and writes nothing. What must not change is that there is still exactly one sale row for that listing cycle.
   r = await call('POST', `/api/listings/${lid}/sold`, null, ahmed);
-  ok('double sold rejected 400', r.status === 400);
+  ok('double sold is a stable no-op', r.status === 200 && r.data.already === true && !!r.data.sale_id, `${r.status} ${JSON.stringify(r.data).slice(0, 80)}`);
+  r = await call('POST', `/api/listings/${lid}/sold`, null, ahmed);
+  ok('and a third press returns the same sale id', r.status === 200 && r.data.sale_id === (await call('POST', `/api/listings/${lid}/sold`, null, ahmed)).data.sale_id);
   r = await call('POST', `/api/listings/${lid}/feature`, null, ahmed);
   ok('feature (demo) works', r.status === 200 && r.data.demo === true);
   r = await call('POST', `/api/listings/${iphoneId}/feature`, null, ahmed);
@@ -332,8 +352,9 @@ const run = async () => {
   ok('mark all read', r.status === 200);
   r = await call('GET', '/api/my/notifications', null, ahmed);
   ok('unread now zero', r.data.unread === 0);
-  r = await call('GET', '/api/my/notifications', null, sara);
-  ok('buyer got deal-accepted notification', r.data.notifications.some(n => n.kind === 'deal'));
+  // the buyer accepted the seller's counter, so the person told "your offer was accepted" is the proposer (the seller)
+  r = await call('GET', '/api/my/notifications', null, ahmed);
+  ok('seller (proposer of the counter) got deal-accepted notification', r.data.notifications.some(n => n.kind === 'deal'));
 
   console.log('== wanted posts ==');
   r = await call('GET', '/api/wanted');
@@ -386,6 +407,12 @@ const run = async () => {
   console.log('== security ==');
   // headers on SPA + API
   {
+    // This needs a served SPA page, and a clean checkout has no web/dist. The fixture cannot be written
+    // here: server/index.js decides `if (fs.existsSync(distDir))` ONCE at module load, and the harness
+    // starts the server before this file runs, so a file created now would be ignored and `/` would 404
+    // with the tighter default CSP (that is exactly how this line failed on a fresh clone: 336 passed,
+    // 1 failed). The harness creates web/dist/index.html before boot for entries flagged
+    // "needs_dist": 1 and removes it in a finally, and its own check proves the removal happened.
     const res = await fetch(`${BASE}/`);
     ok('SPA sends nosniff + CSP + frame-deny', res.headers.get('x-content-type-options') === 'nosniff' && (res.headers.get('content-security-policy') || '').includes("script-src 'self'") && res.headers.get('x-frame-options') === 'DENY');
     const up = await fetch(`${BASE}/uploads/nonexistent.png`);
@@ -471,17 +498,30 @@ const run = async () => {
   ok('compare skips missing listings', r.status === 200 && r.data.listings.length === 1);
 
   console.log('== rentals ==');
-  r = await call('GET', '/api/listings?type=rent');
-  ok('rent filter returns only rentals', r.status === 200 && r.data.listings.length >= 8 && r.data.listings.every(l => l.listing_type === 'rent' && l.rent_period));
+  // The demo's rentals are read from the API, not assumed: the seed used to ship eight rentals, six of
+  // them in categories the form refuses (electronics, appliances, sports), so a test that counted
+  // ">= 8" was passing on data the product would not let anyone create.
+  const meta = (await call('GET', '/api/meta')).data;
+  const refusedSlugs = new Set(meta.categories.filter(c => !c.rent_allowed).map(c => c.slug));
+  const demoRent = (await call('GET', '/api/listings?type=rent')).data.listings;
+  ok('the demo holds exactly the two real rentals', demoRent.length === 2 && demoRent.every(l => l.listing_type === 'rent' && l.rent_period), `found ${demoRent.length}`);
+  const demoRentFull = [];
+  for (const l of demoRent) demoRentFull.push((await call('GET', `/api/listings/${l.id}`)).data);
+  ok('no demo rental sits in a category that refuses rentals', demoRentFull.every(l => !refusedSlugs.has(l.category.slug)), demoRentFull.map(l => l.category.slug).join(', '));
   r = await call('GET', '/api/listings?type=sale');
   ok('sale filter returns only sales', r.status === 200 && r.data.listings.every(l => l.listing_type === 'sale'));
+  const gizaRent = demoRent.filter(l => l.governorate === 'الجيزة');
   r = await call('GET', '/api/listings?type=rent&governorate=' + encodeURIComponent('الجيزة'));
-  ok('rent filter by area', r.status === 200 && r.data.listings.every(l => l.governorate === 'الجيزة' && l.listing_type === 'rent') && r.data.count >= 2);
-  r = await call('POST', '/api/listings', { title: 'شاشة عرض للإيجار', price: 200, category_id: 1, governorate: 'القاهرة', listing_type: 'rent' }, sara);
+  ok('rent filter by area returns the rentals in that governorate', r.status === 200 && r.data.listings.length === gizaRent.length && r.data.listings.every(l => l.governorate === 'الجيزة' && l.listing_type === 'rent'), `${r.data.listings && r.data.listings.length} returned, ${gizaRent.length} exist`);
+  const RENTCAT = meta.categories.find(c => c.slug === 'vehicles').id;
+  const MOBILECAT = meta.categories.find(c => c.slug === 'mobiles').id;
+  r = await call('POST', '/api/listings', { title: 'شاشة عرض للإيجار', price: 200, category_id: MOBILECAT, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day' }, sara);
+  ok('rent outside vehicles/property/services is refused by the server', r.status === 400 && r.data.fields.includes('listing_type'), JSON.stringify(r.data).slice(0, 120));
+  r = await call('POST', '/api/listings', { title: 'شاشة عرض للإيجار', price: 200, category_id: RENTCAT, governorate: 'القاهرة', listing_type: 'rent' }, sara);
   ok('rent without period 400', r.status === 400 && r.data.fields.includes('rent_period'));
-  r = await call('POST', '/api/listings', { title: 'شاشة عرض للإيجار', price: 200, category_id: 1, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day', rent_min: 5, rent_max: 2 }, sara);
+  r = await call('POST', '/api/listings', { title: 'شاشة عرض للإيجار', price: 200, category_id: RENTCAT, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day', rent_min: 5, rent_max: 2 }, sara);
   ok('rent max<min 400', r.status === 400 && r.data.fields.includes('rent_max'));
-  r = await call('POST', '/api/listings', { title: 'شاشة عرض 55 بوصة للإيجار', price: 200, category_id: 1, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'week', rent_min: 1, rent_max: 6, rent_deposit: 1500 }, sara);
+  r = await call('POST', '/api/listings', { title: 'شاشة عرض 55 بوصة للإيجار', price: 200, category_id: RENTCAT, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'week', rent_min: 1, rent_max: 6, rent_deposit: 1500 }, sara);
   ok('rent listing created', r.status === 201);
   const rentId = r.data.id;
   const rentGet = await call('GET', `/api/listings/${rentId}`);
@@ -489,21 +529,26 @@ const run = async () => {
   r = await call('PUT', `/api/listings/${rentId}`, { listing_type: 'sale' }, sara);
   const toSale = await call('GET', `/api/listings/${rentId}`);
   ok('a price-type change goes back to review instead of switching in public', r.status === 202 && r.data.review === true && toSale.data.status === 'pending');
-  r = await call('POST', '/api/listings/25/duplicate', null, ahmed);
-  ok('owner duplicates own rent listing', r.status === 201);
-  const rentDup = await call('GET', `/api/listings/${r.data.id}`);
-  ok('duplicate keeps rent fields', rentDup.data.listing_type === 'rent' && rentDup.data.rent_period === 'day' && rentDup.data.rent_deposit === 2000);
 
   console.log('== rent requests ==');
-  r = await call('POST', '/api/listings/25/rent-requests', { start_date: '2026-12-05', periods: 2 }, sara);
-  ok('renter creates request', r.status === 201 && r.data.total === 600);
-  r = await call('POST', '/api/listings/25/rent-requests', { start_date: '2026-12-06', periods: 2 }, sara);
+  // One of the two rentals is ahmed's and one is someone else's; the owner comes from the API, so a
+  // seed change cannot quietly point these assertions at the wrong ad.
+  const ahmedRent = demoRentFull.find(l => l.seller && l.seller.id === ahmedId);
+  const otherRent = demoRentFull.find(l => l.seller && l.seller.id !== ahmedId);
+  ok('ahmed owns one demo rental and someone else owns the other', !!ahmedRent && !!otherRent, `${demoRentFull.length} rentals`);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/duplicate`, null, ahmed);
+  ok('owner duplicates own rent listing', r.status === 201);
+  const rentDup = await call('GET', `/api/listings/${r.data.id}`);
+  ok('duplicate keeps rent fields', rentDup.data.listing_type === 'rent' && rentDup.data.rent_period === ahmedRent.rent_period && rentDup.data.rent_deposit === ahmedRent.rent_deposit, `${rentDup.data.rent_period}/${rentDup.data.rent_deposit} vs ${ahmedRent.rent_period}/${ahmedRent.rent_deposit}`);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/rent-requests`, { start_date: '2026-12-05', periods: 2 }, sara);
+  ok('renter creates request', r.status === 201 && r.data.total === ahmedRent.price * 2, `${r.data.total} vs ${ahmedRent.price * 2}`);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/rent-requests`, { start_date: '2026-12-06', periods: 2 }, sara);
   ok('duplicate pending request 409', r.status === 409);
-  r = await call('POST', '/api/listings/25/rent-requests', { start_date: '2026-12-05', periods: 99 }, stranger);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/rent-requests`, { start_date: '2026-12-05', periods: ahmedRent.rent_max + 1 }, stranger);
   ok('periods above max 400', r.status === 400);
-  r = await call('POST', '/api/listings/25/rent-requests', { start_date: 'not-a-date', periods: 2 }, stranger);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/rent-requests`, { start_date: 'not-a-date', periods: 2 }, stranger);
   ok('bad date 400', r.status === 400);
-  r = await call('POST', '/api/listings/25/rent-requests', { start_date: '2026-12-05', periods: 2 }, ahmed);
+  r = await call('POST', `/api/listings/${ahmedRent.id}/rent-requests`, { start_date: '2026-12-05', periods: 2 }, ahmed);
   ok('owner cannot request own listing', r.status === 400);
   r = await call('POST', '/api/listings/1/rent-requests', { start_date: '2026-12-05', periods: 2 }, sara);
   ok('request on sale listing 400', r.status === 400);
@@ -514,13 +559,13 @@ const run = async () => {
   ok('non-owner respond 403', r.status === 403);
   r = await call('POST', `/api/rent-requests/${reqId}/respond`, { action: 'accept' }, ahmed);
   ok('owner accepts request', r.status === 200 && r.data.status === 'accepted');
-  const rented = await call('GET', '/api/listings/25');
+  const rented = await call('GET', `/api/listings/${ahmedRent.id}`);
   ok('accepted request marks listing rented', rented.data.status === 'rented');
   r = await call('GET', '/api/rent-requests', null, ahmed);
   ok('accept auto-declines other pending', r.data.incoming.every(x => x.id === reqId || x.status !== 'pending'));
   r = await call('POST', `/api/rent-requests/${reqId}/respond`, { action: 'accept' }, ahmed);
   ok('double respond 400', r.status === 400);
-  r = await call('POST', '/api/listings/26/rent-requests', { start_date: '2026-12-05', periods: 2 }, sara);
+  r = await call('POST', `/api/listings/${otherRent.id}/rent-requests`, { start_date: '2026-12-05', periods: 2 }, sara);
   const cancelId = r.data.id;
   r = await call('POST', `/api/rent-requests/${cancelId}/cancel`, null, sara);
   ok('renter cancels own request', r.status === 200);
@@ -574,7 +619,11 @@ const run = async () => {
   ok('short title returns nulls', (await sug('اب')).suggested_category_id === null);
   const simIphone = await sug('آيفون 12');
   ok('similar stats for آيفون from seeded listings', simIphone.similar && simIphone.similar.count >= 1 && simIphone.similar.avg > 0 && Array.isArray(simIphone.similar.sample) && simIphone.similar.sample.length >= 1);
-  ok('rental listings excluded from similar sale stats', (await sug('كاميرا كانون')).similar === null);
+  // The two demo rentals share their keywords with sale ads (a car, a motorbike), so the honest check
+  // is not "similar is null" but "no rental is ever sampled as a comparable sale".
+  const rentIds = new Set(demoRentFull.map(l => l.id));
+  const simCar = await sug('عربية فيرنا');
+  ok('similar sale stats never sample a rental ad', simCar.similar && simCar.similar.sample.length >= 1 && simCar.similar.sample.every(x => !rentIds.has(x.id)), JSON.stringify(simCar.similar && simCar.similar.sample));
 
   console.log('== meetup spots (M52) ==');
   r = await call('GET', '/api/meta/meetup-spots?governorate=' + encodeURIComponent('القاهرة'));
@@ -585,7 +634,7 @@ const run = async () => {
   ok('invalid governorate 400', r.status === 400);
 
   console.log('== rental-return reminders (M53) ==');
-  r = await call('POST', '/api/listings', { title: 'عدة تصوير للإيجار تيست', price: 200, category_id: 2, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day', rent_min: 1, rent_max: 14 }, sara);
+  r = await call('POST', '/api/listings', { title: 'عدة تصوير للإيجار تيست', price: 200, category_id: RENTCAT, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day', rent_min: 1, rent_max: 14 }, sara);
   ok('sara creates rental listing', r.status === 201);
   const rentLid = r.data.id;
   r = await call('POST', `/api/listings/${rentLid}/rent-requests`, { start_date: '2026-11-01', periods: 2 }, mohamed);
@@ -621,19 +670,24 @@ const run = async () => {
   ok('verdict is a known value', ['below', 'near', 'above', 'unknown'].includes(mine.verdict));
 
   console.log('== rental yield analytics (M57) ==');
+  // Built from what exists: sara's own created rental (one accepted 2-day booking) and a fresh rental
+  // she creates with no bookings, plus mohamed's motorbike, which the seed has out on a 12-day booking
+  // and 5 days of history before it (150/day -> 2550, 17 booked days over 25 listed).
   const ry = (await call('GET', '/api/my/analytics', null, sara)).data;
-  ok('rentals array scoped to owner rentals', Array.isArray(ry.rentals) && ry.rentals.length === 4);
   const gear = ry.rentals.find(x => x.title.includes('عدة تصوير'));
   ok('new rental with past booking: occupancy capped at 100', gear && gear.occupancy === 100 && gear.booked_days === 2 && gear.income === 400 && gear.listed_days === 1);
-  const washer = ry.rentals.find(x => x.title.includes('غسالة'));
-  ok('currently-rented listing: full occupancy + rented_now', washer && washer.rented_now === true && washer.occupancy === 100 && washer.income === 1000 && !!washer.booked_until);
-  const laptop = ry.rentals.find(x => x.title.includes('لاب توب'));
-  ok('past rental: partial occupancy from history', laptop && laptop.occupancy === 41 && laptop.income === 2400 && laptop.rented_now === false);
-  const freezer = ry.rentals.find(x => x.title.includes('ديب فريزر'));
-  ok('never-rented listing shows zeros', freezer && freezer.occupancy === 0 && freezer.income === 0 && freezer.rented_now === false);
-  ok('portfolio aggregates', ry.rental_portfolio && ry.rental_portfolio.count === 4 && ry.rental_portfolio.income === 3800 && ry.rental_portfolio.avg_occupancy === 60);
+  r = await call('POST', '/api/listings', { title: 'دراجة تيست تحليلات', price: 100, category_id: RENTCAT, governorate: 'القاهرة', listing_type: 'rent', rent_period: 'day', rent_min: 1, rent_max: 7 }, sara);
+  ok('a rental with no bookings is created', r.status === 201);
+  const freshId = r.data.id;
+  const ry2 = (await call('GET', '/api/my/analytics', null, sara)).data;
+  const fresh = ry2.rentals.find(x => x.id === freshId);
+  ok('never-rented listing shows zeros', fresh && fresh.occupancy === 0 && fresh.income === 0 && fresh.rented_now === false);
+  ok('rentals array scoped to owner rentals', ry2.rentals.length === 2 && ry2.rentals.every(x => x.id === gear.id || x.id === freshId), JSON.stringify(ry2.rentals.map(x => x.id)));
+  ok('portfolio aggregates', ry2.rental_portfolio && ry2.rental_portfolio.count === 2 && ry2.rental_portfolio.income === 400 && ry2.rental_portfolio.avg_occupancy === 50, JSON.stringify(ry2.rental_portfolio));
   const ryM = (await call('GET', '/api/my/analytics', null, mohamed)).data;
-  ok('no cross-owner leakage', ryM.rentals.length === 1 && ryM.rentals[0].title.includes('موتوسيكل') && ryM.rentals[0].income === 0);
+  const bike = ryM.rentals[0] || {};
+  ok('currently-rented listing: full history + rented_now', ryM.rentals.length === 1 && bike.title.includes('موتوسيكل') && bike.rented_now === true && bike.income === 2550 && bike.booked_days === 17, JSON.stringify(bike));
+  ok('no cross-owner leakage', !ry2.rentals.some(x => x.title.includes('موتوسيكل')) && !ryM.rentals.some(x => x.id === gear.id || x.id === freshId));
 
   console.log('== time-to-sell analytics (M58) ==');
   const mona = (await call('POST', '/api/auth/login', { phone: '01110000004', pin: '1234' })).data.token;
@@ -676,15 +730,22 @@ const run = async () => {
   const advNew = (await call('GET', '/api/my/analytics', null, advFresh.token)).data.advice;
   ok('user with no listings gets empty advice', Array.isArray(advNew) && advNew.length === 0);
 
-  console.log('== search relevance ranking (M55) ==');
+  console.log('== search matching and feed order (ranking by relevance removed) ==');
   r = await call('POST', '/api/listings', { title: 'شنطة جلد طبيعي تيست ترتيب', price: 500, category_id: 7, governorate: 'القاهرة', description: 'خامة أصلي مضمونة' }, mohamed);
   const rankLid = r.data.id;
   ok('description-only competitor created', r.status === 201);
   r = await call('GET', '/api/listings?q=' + encodeURIComponent('جلد أصلي'));
-  ok('title+phrase match ranks first', r.status === 200 && r.data.listings[0].id === 16);
-  ok('description-only match ranks below title match', r.data.listings.findIndex(l => l.id === rankLid) > r.data.listings.findIndex(l => l.id === 16));
+  // Ranking by relevance is a future item behind the 2000-candidate gate: ordered by score, a word
+  // that matched every listing took 271.89ms against 0.09ms in feed order, so the order is the feed
+  // order. If ranking comes back, the two "ranks first" / "ranks below" assertions come back with it.
+  ok('a listing with the word in its title is in the results', r.status === 200 && r.data.listings.some(l => l.id === 16));
+  ok('a listing with the word only in its description is in the results too', r.status === 200 && r.data.listings.some(l => l.id === rankLid));
+  const inFeedOrder = Array.isArray(r.data.listings) && r.data.listings.every((l, i, a) => i === 0 ||
+    (a[i - 1].featured ? 1 : 0) > (l.featured ? 1 : 0) ||
+    ((a[i - 1].featured ? 1 : 0) === (l.featured ? 1 : 0) && (a[i - 1].created_at > l.created_at || (a[i - 1].created_at === l.created_at && a[i - 1].id > l.id))));
+  ok('the results come in feed order: featured, then created_at, then id, each descending', r.status === 200 && r.data.listings.length > 1 && inFeedOrder);
   r = await call('GET', '/api/listings?q=' + encodeURIComponent('جلد أصلي') + '&sort=price_asc');
-  ok('explicit sort overrides relevance', r.status === 200 && r.data.listings[0].price <= r.data.listings[r.data.listings.length - 1].price);
+  ok('explicit sort overrides the feed order', r.status === 200 && r.data.listings[0].price <= r.data.listings[r.data.listings.length - 1].price);
   r = await call('GET', '/api/listings?q=' + encodeURIComponent('ايفون'));
   ok('normalized Arabic matches آيفون titles', r.status === 200 && r.data.listings.some(l => l.title.includes('آيفون')));
 
@@ -699,8 +760,8 @@ const run = async () => {
   r = await call('GET', '/api/my/dupe-check?title=' + encodeURIComponent('آيفون'));
   ok('dupe-check 401 for guest', r.status === 401);
 
-  r = await call('POST', '/api/listings/25/repost', null, ahmed);
-  const reposted = await call('GET', '/api/listings/25');
+  r = await call('POST', `/api/listings/${ahmedRent.id}/repost`, null, ahmed);
+  const reposted = await call('GET', `/api/listings/${ahmedRent.id}`);
   ok('rented listing repostable', r.status === 200 && reposted.data.status === 'active');
 
   console.log('== category specs (M62) ==');
@@ -853,7 +914,9 @@ const run = async () => {
   const png1 = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#39c' } }).png().toBuffer();
   const polyglot = Buffer.concat([png1, Buffer.from('<script>alert(1)</script><?php system($_GET[0]); ?>POLYGLOT-MARKER')]);
   g = await getListingImg('بولي جلوت', 'data:image/png;base64,' + polyglot.toString('base64'));
-  ok('polyglot (image + trailing script) accepted as image only', !!g.buf);
+  // "as image only" is the claim in the label: the upload has to come back typed as an image, not
+  // merely be accepted. The trailing-payload half is the next assertion.
+  ok('polyglot (image + trailing script) accepted as an image', !!g.buf && /^image\//.test(g.ct || ''), `${g.ct || 'no content-type'}, ${g.buf ? g.buf.length : 0} bytes`);
   ok('trailing script/php payload removed by re-encode', g.buf && !g.buf.includes(Buffer.from('POLYGLOT-MARKER')) && !g.buf.includes(Buffer.from('<script')));
   const big = await sharp({ create: { width: 3000, height: 2000, channels: 3, background: '#486' } }).jpeg({ quality: 60 }).toBuffer();
   g = await getListingImg('صورة كبيرة', 'data:image/jpeg;base64,' + big.toString('base64'));
@@ -861,12 +924,14 @@ const run = async () => {
   ok('oversized dimensions downscaled to <=1600px', bm.width <= 1600 && bm.height <= 1600 && bm.width === 1600, JSON.stringify(bm.width));
   const gifBuf = await sharp({ create: { width: 20, height: 20, channels: 3, background: '#fa0' } }).gif().toBuffer();
   g = await getListingImg('جيف', 'data:image/gif;base64,' + gifBuf.toString('base64'));
-  ok('gif re-encoded to static png', g.url && g.url.endsWith('.png') && (await sharp(g.buf).metadata()).format === 'png');
+  ok('gif re-encoded to a single-frame webp', g.url && g.url.endsWith('.webp') && (await sharp(g.buf).metadata()).format === 'webp', g.url);
   g = await getListingImg('امتداد خادع', 'data:image/png;base64,' + jpgExif.toString('base64'));
-  ok('mislabeled mime: real format detected, served as image/*', g.buf && /^image\//.test(g.ct || '') && (await sharp(g.buf).metadata()).format === 'jpeg');
-  const noise = await sharp({ create: { width: 1800, height: 1800, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 70 } } }).png({ compressionLevel: 0 }).toBuffer();
-  g = await getListingImg('أكبر من 2 ميجا', 'data:image/png;base64,' + noise.toString('base64'));
-  ok('file over 2MB refused', noise.length > 2 * 1024 * 1024 && g.none === true);
+  ok('mislabeled mime: the bytes decide, and the result is our own webp', g.buf && /^image\//.test(g.ct || '') && (await sharp(g.buf).metadata()).format === 'webp');
+  // 1850x1850 of noise at level 0 is ~10.3MB: over the 10MB cap, and its base64 form (~13.7MB) still
+  // fits the 15mb JSON body the data-URL door uses. Bigger would be refused by the body limit first.
+  const noise = await sharp({ create: { width: 1880, height: 1880, channels: 3, noise: { type: 'gaussian', mean: 128, sigma: 70 } } }).png({ compressionLevel: 0 }).toBuffer();
+  g = await getListingImg('أكبر من 10 ميجا', 'data:image/png;base64,' + noise.toString('base64'));
+  ok('file over 10MB refused', noise.length > 10 * 1024 * 1024 && g.none === true);
   const bomb = await sharp({ create: { width: 7000, height: 7000, channels: 3, background: '#000' } }).png({ compressionLevel: 9 }).toBuffer();
   g = await getListingImg('قنبلة ضغط', 'data:image/png;base64,' + bomb.toString('base64'));
   ok('decompression bomb (49MP) refused', g.none === true || g.status === 400);
@@ -941,6 +1006,13 @@ const run = async () => {
   ok('renter sees proposed rate, note and chat link', mineReq && mineReq.rate === prop && mineReq.note && mineReq.conversation_id > 0);
 
   console.log(`\n${pass} passed, ${fail} failed`);
+  gate.report();
   process.exit(fail ? 1 : 0);
 };
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+// This line used to sit HERE, at module load, so it was printed before run() had executed a single
+// assertion: the canonical machine line always read `passed=0 failed=0` while the human-shaped line
+// inside run() carried the real count. It now goes out after the last assertion, next to that line,
+// and a crash before it means no summary at all, which the harness reports as "no summary line".
 run().catch(e => { console.error('TEST CRASH', e); process.exit(1); });

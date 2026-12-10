@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { softDeleteListing, softDeleteUser } from '../server/retention.js';
-import { freePort } from './free-port.mjs';
+import { freePort } from '../test/helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
 // sign-up now needs proof of phone ownership: ask for a code, then register with it
@@ -151,4 +151,7 @@ try {
 }
 
 console.log(`${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

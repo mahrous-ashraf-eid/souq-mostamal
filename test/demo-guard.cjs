@@ -39,5 +39,8 @@ const run = (env, ms, port) => new Promise((res) => {
   p2.kill();
   fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(dir2, { recursive: true, force: true });
   console.log(pass + ' pass ' + fail + ' fail');
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
   process.exit(fail ? 1 : 0);
 })();

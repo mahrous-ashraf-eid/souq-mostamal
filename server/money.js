@@ -16,12 +16,20 @@
 // MONEY_COLUMNS is the single list of which columns hold money, so the migration, the schema check and
 // the tests cannot disagree about it.
 
+import { num } from './format.js';
+
 export const MINOR_PER_EGP = 100;
 
+// Every entry here is an amount of money in EGP. Not a bound, not a count, not a duration.
+//
+// rent_min and rent_max were on this list and they are the number of MONTHS a rental can run for: the
+// route compares periods against them (index.js:1668-1669) and validation requires an integer >= 1
+// (index.js:1539-1541). The minor-column trigger multiplies every entry by 100, so a minimum of 6 months
+// was being mirrored as 600 in rent_min_minor. Nothing reads that column today, which is exactly why it
+// would have survived review: the two columns agree with each other, and the day the old column is
+// dropped the minimum becomes 600 months and every rent request is refused as too short.
 export const MONEY_COLUMNS = [
   { table: 'listings', column: 'price', minor: 'price_minor' },
-  { table: 'listings', column: 'rent_min', minor: 'rent_min_minor' },
-  { table: 'listings', column: 'rent_max', minor: 'rent_max_minor' },
   { table: 'listings', column: 'rent_deposit', minor: 'rent_deposit_minor' },
   { table: 'offers', column: 'amount', minor: 'amount_minor' },
   { table: 'offers', column: 'counter_amount', minor: 'counter_amount_minor' },
@@ -65,7 +73,7 @@ export function formatEGP(minor, { currency = true } = {}) {
   if (minor === null || minor === undefined) return '';
   const egp = fromMinor(minor);
   const digits = Number.isInteger(egp) ? 0 : 2;
-  const text = egp.toLocaleString('ar-EG', { minimumFractionDigits: digits, maximumFractionDigits: 2 });
+  const text = num(egp, 'ar', { minimumFractionDigits: digits, maximumFractionDigits: 2 });
   return currency ? `${text} ج.م` : text;
 }
 

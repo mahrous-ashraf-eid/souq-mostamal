@@ -1,8 +1,9 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
-import { api, formatPrice, timeAgo, processImage, getToken } from '../api.js';
+import { api, formatPrice, timeAgo, processImageBlob, uploadImage, getToken } from '../api.js';
 import { UserCtx } from '../App.jsx';
 import { Empty, Spinner, Avatar, Modal, offerStatusLabel, toast, nav } from '../ui.jsx';
 import { useLang, REPORT_REASONS_AR, REPORT_REASONS_EN } from '../i18n.jsx';
+import { translatePostError } from '../post-errors.js';
 
 function ChatImage({ src }) {
   const [url, setUrl] = useState(null);
@@ -22,6 +23,14 @@ function ChatImage({ src }) {
   if (!url) return <span style={{ fontSize: '.8rem', color: 'var(--muted)' }}>📷 …</span>;
   return <img src={url} alt="" style={{ maxWidth: 220, maxHeight: 280, borderRadius: 10, display: 'block', cursor: 'zoom-in' }} onClick={() => window.open(url, '_blank')} />;
 }
+
+// A row is a counter when it was proposed as one. The status says so while the row is live
+// (`counter_pending`); once the row is answered the status moves on, so the durable fact is the pair the
+// counter branch always writes: this row's amount is another row's `counter_amount`. The note is not usable
+// here - it is text the proposer types, and keying the card off it was the defect this replaced: a buyer
+// typing the seller's wording got the seller's buttons removed and a button that returned 403.
+const isCounterRow = (o, all) => o.status === 'counter_pending'
+  || all.some(p => p.id !== o.id && p.counter_amount === o.amount);
 
 export default function Chat({ id }) {
   const { user } = useContext(UserCtx);
@@ -55,10 +64,17 @@ export default function Chat({ id }) {
   // scroll the message list itself, never the page (scrollIntoView used to drag the whole document)
   useEffect(() => { const el = msgsRef.current; if (el) el.scrollTop = el.scrollHeight; }, [thread?.messages?.length, thread?.offers?.length]);
 
+  // Same guard as the publish button: tapping «ابعت» three times fast sent the message three times.
+  // Kept above the early return: a hook below it made React throw #310 (rendered more hooks than
+  // the previous render) and blank the whole page for every signed-in user.
+  const sending = useRef(false);
+  // P0-2 in chat: the photo uploads as bytes and the message carries the path. A failed photo never
+  // blocks the text box — it sits in its own strip with its own retry, and the typed text stays put.
+  const [imgUp, setImgUp] = useState(null);
+  const lastImg = useRef(null);
+
   if (user === undefined || user === null) return <Spinner />;
 
-  // Same guard as the publish button: tapping «ابعت» three times fast sent the message three times.
-  const sending = useRef(false);
   const send = async () => {
     if (!body.trim() || sending.current) return;
     sending.current = true;
@@ -71,14 +87,21 @@ export default function Chat({ id }) {
   };
 
   const sendImage = async (file) => {
-    if (!file || sending.current) return;
-    sending.current = true;
+    if (!file) return;
+    lastImg.current = file;
+    setImgUp({ progress: 0, status: 'uploading', error: null });
     try {
-      const dataUrl = await processImage(file);
-      await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { image: dataUrl } });
+      const blob = await processImageBlob(file);
+      const saved = await uploadImage(blob, { kind: 'chat', onProgress: (p) => setImgUp(u => (u && u.status === 'uploading' ? { ...u, progress: p } : u)) });
+      // the path is the message: the server writes the media row with the message and conversation ids
+      await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { body: saved.url } });
+      setImgUp(null);
       loadThread(id); loadConvs();
-    } catch { toast(t('ld.err'), true); }
-    finally { sending.current = false; }
+    } catch (e) {
+      const tr = translatePostError(e.status, e.data, { offline: !!e.offline });
+      const one = tr.items[0];
+      setImgUp({ progress: 0, status: 'failed', error: one ? t(one.key, one.vars) : t(tr.banner.key, tr.banner.vars) });
+    }
   };
 
   const sendOffer = async () => {
@@ -147,6 +170,10 @@ export default function Chat({ id }) {
                     {t('ch.about')} <a href={`#/listing/${thread.listing?.id}`}>{thread.listing?.title}</a> — {formatPrice(thread.listing?.price)}
                     {thread.listing?.status === 'sold' && t('ch.soldParens')}
                   </div>
+                  {/* Its own line, outside the single-line ellipsis above. Measured at 390: inside that line
+                      the badge was clipped to nothing on a sold listing, which is the state where the buyer
+                      most needs it. A warning that can be ellipsised away is not a warning. */}
+                  {thread.listing?.risky ? <div style={{ color: 'var(--danger)', fontWeight: 700, fontSize: '.76rem' }}>{t('card.risky')}</div> : null}
                 </div>
                 <div className="chat-actions">
                 {thread.role === 'buyer' && thread.listing?.status === 'active' && !thread.symbolic && (
@@ -232,36 +259,48 @@ export default function Chat({ id }) {
                     <span className="time">{timeAgo(m.created_at)}{m.sender_id === user.id && m.read_at ? ' · ✓✓' : ''}</span>
                   </div>
                 ))}
-                {thread.offers.slice().reverse().map(o => (
+                {thread.offers.slice().reverse().map(o => {
+                  const isCounter = isCounterRow(o, thread.offers);
+                  return (
                   <div key={`o${o.id}`} className="offer-card">
-                    <div style={{ fontSize: '.8rem', fontWeight: 700 }}>🤝 {o.note === 'عرض مضاد من البائع' ? t('ch.counter') : t('ch.priceOffer')}</div>
+                    <div style={{ fontSize: '.8rem', fontWeight: 700 }}>🤝 {isCounter ? t('ch.counter') : t('ch.priceOffer')}</div>
                     <div className="amt">{formatPrice(o.amount)}</div>
                     <div className={`offer-status ${o.status}`}>{offerStatusLabel(o.status, lang)}</div>
-                    {o.status === 'pending' && (
+                    {!o.respondable && (
+                      <div style={{ fontSize: '.75rem', color: 'var(--muted)', marginTop: 6 }}>{t('my.readOnly')}</div>
+                    )}
+                    {o.respondable && (o.status === 'pending' || o.status === 'counter_pending') && (
                       <div style={{ display: 'flex', gap: 6, justifyContent: 'center', marginTop: 8, flexWrap: 'wrap' }}>
-                        {o.seller_id === user.id && o.note !== 'عرض مضاد من البائع' ? (
+                        {/* Who decides comes from the status, not from who is looking at the screen. A
+                            `pending` row is the buyer's proposal, so the seller gets all three moves on a
+                            genuine buyer offer. A `counter_pending` row is the seller's proposal, so the
+                            buyer gets the answer they never had. */}
+                        {o.status === 'pending' && o.seller_id === user.id && (
                           <>
-                            <button className="btn btn-primary btn-sm" onClick={() => respondOffer(o.id, 'accept')}>{t('ch.accept')}</button>
-                            <button className="btn btn-ghost btn-sm" onClick={() => counterOffer(o.id)}>{t('ch.counterBtn')}</button>
+                            {o.actionable && <button className="btn btn-primary btn-sm" onClick={() => respondOffer(o.id, 'accept')}>{t('ch.accept')}</button>}
+                            {o.actionable && <button className="btn btn-ghost btn-sm" onClick={() => counterOffer(o.id)}>{t('ch.counterBtn')}</button>}
                             <button className="btn btn-danger btn-sm" onClick={() => respondOffer(o.id, 'decline')}>{t('ch.decline')}</button>
                           </>
-                        ) : null}
-                        {o.buyer_id === user.id && o.note === 'عرض مضاد من البائع' ? (
+                        )}
+                        {o.status === 'counter_pending' && o.buyer_id === user.id && (
                           <>
-                            <button className="btn btn-primary btn-sm" onClick={() => respondOffer(o.id, 'accept')}>{t('ch.agreeTo', { price: formatPrice(o.amount) })}</button>
+                            {o.actionable && <button className="btn btn-primary btn-sm" onClick={() => respondOffer(o.id, 'accept')}>{t('ch.agreeTo', { price: formatPrice(o.amount) })}</button>}
                             <button className="btn btn-danger btn-sm" onClick={() => respondOffer(o.id, 'decline')}>{t('ch.decline')}</button>
                           </>
-                        ) : null}
-                        {o.buyer_id === user.id && o.note !== 'عرض مضاد من البائع' ? (
+                        )}
+                        {o.status === 'pending' && o.buyer_id === user.id && (
                           <button className="btn btn-ghost btn-sm" onClick={() => respondOffer(o.id, 'withdraw')}>{t('ch.withdraw')}</button>
-                        ) : null}
+                        )}
+                        {o.status === 'counter_pending' && o.seller_id === user.id && (
+                          <span style={{ fontSize: '.78rem', color: 'var(--muted)' }}>{t('my.awaitingBuyer')}</span>
+                        )}
                       </div>
                     )}
                     {o.status === 'accepted' && (
                       <div style={{ fontSize: '.78rem', marginTop: 6, background: '#dcfce7', borderRadius: 8, padding: 6 }}>
                         {t('ch.deal', { price: formatPrice(o.amount) })}
                         {o.buyer_confirmed_at ? <div style={{ marginTop: 4, fontWeight: 700 }}>{t('hand.done')}</div>
-                          : o.buyer_id === user.id ? (
+                          : (o.respondable && o.buyer_id === user.id) ? (
                             <div style={{ marginTop: 6 }}>
                               <div style={{ marginBottom: 4 }}>{t('hand.confirmHint')}</div>
                               <button className="btn btn-primary btn-sm" onClick={() => confirmReceipt(o.id)}>{t('hand.confirm')}</button>
@@ -270,7 +309,8 @@ export default function Chat({ id }) {
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
                 <div />
               </div>
 
@@ -305,6 +345,25 @@ export default function Chat({ id }) {
                       📍 {s}
                     </button>
                   ))}
+                </div>
+              )}
+              {imgUp && (
+                <div className={'chat-imgup' + (imgUp.status === 'failed' ? ' chat-imgup-failed' : '')}
+                  role={imgUp.status === 'failed' ? 'alert' : 'status'}>
+                  {imgUp.status === 'uploading' ? (
+                    <>
+                      <span className="chat-imgup-label">{t('ch.imgUploading')}</span>
+                      <span className="chat-imgup-bar" role="progressbar" aria-valuenow={imgUp.progress} aria-valuemin={0} aria-valuemax={100}>
+                        <i style={{ width: imgUp.progress + '%' }} />
+                      </span>
+                      <em>{imgUp.progress}%</em>
+                    </>
+                  ) : (
+                    <>
+                      <span className="img-err">{imgUp.error}</span>
+                      <button type="button" className="btn btn-sm img-retry" onClick={() => sendImage(lastImg.current)}>{t('post.img.retry')}</button>
+                    </>
+                  )}
                 </div>
               )}
               <div className="chat-input">

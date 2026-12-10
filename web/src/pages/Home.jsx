@@ -52,10 +52,15 @@ export default function Home() {
   const [latest, setLatest] = useState(null);
   const { t, lang } = useLang();
 
-  useEffect(() => {
-    api('/api/listings?featured=1').then(d => setFeatured(d.listings)).catch(() => setFeatured([]));
-    api('/api/listings?sort=newest').then(d => setLatest(d.listings.slice(0, 12))).catch(() => setLatest([]));
-  }, []);
+  const [listErr, setListErr] = useState(null);
+  // Same rule as Browse: a request that fails leaves the shelf empty for a reason the visitor can
+  // act on, instead of telling them the marketplace has nothing in it.
+  const loadLists = () => {
+    setListErr(null);
+    api('/api/listings?featured=1').then(d => setFeatured(d.listings)).catch((e) => setListErr(e));
+    api('/api/listings?sort=newest').then(d => setLatest(d.listings.slice(0, 12))).catch((e) => setListErr(e));
+  };
+  useEffect(loadLists, []);
 
   const [sug, setSug] = useState(null);
   const [trending, setTrending] = useState([]);
@@ -162,11 +167,18 @@ export default function Home() {
           ))}
         </div>
 
+        {listErr && (
+          <div className="panel" role="alert" style={{ margin: '18px 0' }}>
+            <b>{t('list.errTitle')}</b>
+            <p style={{ margin: '6px 0 12px', color: 'var(--muted)' }}>{t('list.errHint')}</p>
+            <button className="btn btn-outline" onClick={loadLists}>{t('net.retry')}</button>
+          </div>
+        )}
         <div className="section-title">
           <h2>{t('home.featured')}</h2>
           <a href="#/browse">{t('home.seeAll')}</a>
         </div>
-        {featured === null ? <SkeletonGrid n={4} /> : (
+        {featured === null ? (listErr ? null : <SkeletonGrid n={4} />) : (
           <div className="grid">{featured.slice(0, 4).map(l => <ListingCard key={l.id} l={l} />)}</div>
         )}
 
@@ -174,7 +186,7 @@ export default function Home() {
           <h2>{t('home.latest')}</h2>
           <a href="#/browse">{t('home.seeAll')}</a>
         </div>
-        {latest === null ? <SkeletonGrid n={8} /> : (
+        {latest === null ? (listErr ? null : <SkeletonGrid n={8} />) : (
           <div className="grid">{latest.map(l => <ListingCard key={l.id} l={l} />)}</div>
         )}
 

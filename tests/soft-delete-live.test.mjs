@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { softDeleteListing } from '../server/retention.js';
-import { freePort } from './free-port.mjs';
+import { freePort } from '../test/helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
 const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
@@ -104,7 +104,10 @@ try {
   ok('after: seller analytics drops its price position', !(await analytics()).includes(id));
   ok('after: compare drops it', !(await compare()).includes(id));
   const s1 = await stats();
-  ok('after: admin stats moves it from active to hidden', s1.listings_active === s0.listings_active - 1 && s1.listings_hidden === s0.listings_hidden + 1, JSON.stringify({ before: [s0.listings_active, s0.listings_hidden], after: [s1.listings_active, s1.listings_hidden] }));
+  ok('after: admin stats moves it from active to deleted, and not into the moderation count',
+    s1.listings_active === s0.listings_active - 1 && s1.listings_deleted === s0.listings_deleted + 1 &&
+    s1.listings_hidden === s0.listings_hidden && s1.listings_off_feed === s0.listings_off_feed + 1,
+    JSON.stringify({ before: [s0.listings_active, s0.listings_hidden, s0.listings_deleted, s0.listings_off_feed], after: [s1.listings_active, s1.listings_hidden, s1.listings_deleted, s1.listings_off_feed] }));
   const a1 = await adminAnalytics();
   // admin analytics counts every row on purpose (deleted ones stay for the record), so the number
   // must NOT move: that is the documented behaviour of an admin surface, not a leak.
@@ -122,4 +125,7 @@ try {
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 process.exit(fail ? 1 : 0);

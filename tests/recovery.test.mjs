@@ -1,5 +1,10 @@
 // Account recovery tests. Run with the server up: BASE=http://localhost:3700 node tests/recovery.test.mjs
-const B = process.env.BASE || 'http://localhost:3700';
+const B = process.env.BASE;
+// Required, never a fallback: a test that defaults to a fixed port will happily assert
+// against whatever else answers on it, and a green number then belongs to a stranger. The harness
+// always sets BASE to the server it booted, so a missing BASE means this file was run by hand
+// without one - say so and stop rather than guess.
+if (!B) { console.error('tests/recovery.test.mjs needs BASE (the server under test). Run it through test/with-server.cjs.'); process.exit(2); }
 let pass = 0, fail = 0; const ok = (n, c, x = '') => { c ? pass++ : (fail++, console.log('FAIL', n, x)); };
 const call = async (p, m = 'GET', b, tok) => { const r = await fetch(B + p, { method: m, headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) }, body: b ? JSON.stringify(b) : undefined }); let j = null; try { j = await r.json(); } catch {} return { s: r.status, j }; };
 // sign-up now needs proof of phone ownership: ask for a code, then register with it
@@ -36,4 +41,7 @@ const l2 = await call('/api/auth/login', 'POST', { phone, pin: '846213' }); cons
 ok('change pin wrong old', (await call('/api/me/pin', 'POST', { old_pin: '000000', new_pin: '735192' }, l2.j.token)).s === 403);
 ok('change pin ok', (await call('/api/me/pin', 'POST', { old_pin: '846213', new_pin: '735192' }, l2.j.token)).s === 200);
 ok('other session revoked, this kept', (await call('/api/me', 'GET', null, l3.j.token)).s === 401 && (await call('/api/me', 'GET', null, l2.j.token)).s === 200);
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
 console.log(`recovery: ${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

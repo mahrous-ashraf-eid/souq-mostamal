@@ -4,7 +4,9 @@ import { MetaCtx, UserCtx } from '../App.jsx';
 import { Avatar, toast } from '../ui.jsx';
 import { useLang, govName } from '../i18n.jsx';
 
-const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const MAX_AVATAR_BYTES = 10 * 1024 * 1024; // must match UPLOAD_MAX_BYTES in server/svg.js
+// the sentence reads the limit out of that constant instead of restating it, so it cannot drift
+const MAX_AVATAR_MB = Math.round(MAX_AVATAR_BYTES / (1024 * 1024));
 const OK_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
 // Profile: name, governorate and picture. The name and the governorate are what a buyer sees on
@@ -30,14 +32,18 @@ export default function ProfilePanel() {
     setErr(''); setSaved(false);
     if (!file) return;
     if (!OK_TYPES.includes(file.type)) { setErr(t('pf.badType')); return; }
-    if (file.size > MAX_AVATAR_BYTES) { setErr(t('pf.badSize')); return; }
+    if (file.size > MAX_AVATAR_BYTES) { setErr(t('pf.badSize', { max: MAX_AVATAR_MB })); return; }
     setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', file);
       const res = await fetch('/api/uploads', { method: 'POST', headers: { Authorization: 'Bearer ' + getToken() }, body: fd });
       const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.files?.[0]?.url) throw new Error('upload');
+      if (!res.ok || !data?.files?.[0]?.url) {
+        // a HEIC photo gets the sentence that says what to change, not "the upload failed"
+        setErr(data?.error === 'heic_not_supported' ? t('pf.heic') : t('pf.uploadErr'));
+        return;
+      }
       setAvatar(data.files[0].url);
     } catch { setErr(t('pf.uploadErr')); }
     finally { setUploading(false); if (fileRef.current) fileRef.current.value = ''; }
@@ -91,7 +97,7 @@ export default function ProfilePanel() {
             {avatar && <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={removeAvatar}>{t('pf.remove')}</button>}
           </div>
         </div>
-        <div className="hint">{t('pf.photoHint')}</div>
+        <div className="hint">{t('pf.photoHint', { max: MAX_AVATAR_MB })}</div>
       </div>
 
       <div className="field">

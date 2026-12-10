@@ -14,5 +14,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ok('old session gone, recent kept', d.prepare("SELECT count(*) c FROM sessions WHERE token LIKE 'a%'").get().c === 0 && d.prepare("SELECT count(*) c FROM sessions WHERE token LIKE 'b%'").get().c === 1);
   const q = d.prepare('SELECT q FROM search_terms').all().map((r) => r.q);
   ok('old one-off term gone', !q.includes('old one')); ok('popular and fresh terms kept', q.includes('old popular') && q.includes('fresh'));
+// The gate reads a number, not a pile of lines: a script that cannot state how many assertions it ran
+// is unknown, not green. `node test/with-server.cjs` fails a script that ends without this line.
+console.log(`SUMMARY passed=${pass} failed=${fail}`);
   d.close(); fs.rmSync(dir, { recursive: true, force: true }); console.log(pass + ' pass ' + fail + ' fail'); process.exit(fail ? 1 : 0);
 })();

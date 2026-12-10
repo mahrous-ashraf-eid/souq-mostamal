@@ -8,6 +8,7 @@
     "expo": "~58.1.2",
     "expo-constants": "~58.0.16",
     "expo-font": "~58.0.12",
+    "expo-image-picker": "~58.0.10",
     "expo-linking": "~58.0.17",
     "expo-router": "~58.0.35",
     "expo-secure-store": "~58.0.4",
@@ -30,7 +31,10 @@
     "web": "expo start --web",
     "export:web": "expo export --platform web",
     "typecheck": "tsc --noEmit",
-    "test": "node tests/refresh.test.mjs"
+    "test": "node tests/demo-copy.test.mjs && node tests/refresh.test.mjs && node tests/arabic-count.test.mjs && node tests/browse.test.mjs && node tests/sell.test.mjs && node tests/messages.test.mjs && node tests/offers.test.mjs && node tests/my-listings.test.mjs && node tests/notifications.test.mjs && node tests/favorites.test.mjs && node tests/favorite-hearts.test.mjs && node tests/saved-searches.test.mjs && node tests/seller.test.mjs && node tests/verify.test.mjs && node tests/wanted.test.mjs && node tests/session.test.mjs"
   },
-  "private": true
+  "private": true,
+  "overrides": {
+    "minimatch": "^11.0.12"
+  }
 }

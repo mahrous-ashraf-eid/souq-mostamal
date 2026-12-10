@@ -22,14 +22,19 @@ export default function Browse() {
   const [allListings, setAllListings] = useState([]);
   const [page, setPage] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [err, setErr] = useState(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveLabel, setSaveLabel] = useState('');
 
   const withNear = (filters) => (filters.sort === 'near' && user?.governorate ? { ...filters, near: user.governorate } : filters);
   const load = (filters) => {
     const qs = new URLSearchParams(Object.entries(withNear(filters)).filter(([, v]) => v)).toString();
-    setData(null); setPage(1); setAllListings([]);
-    api(`/api/listings?${qs}`).then(d => { setData(d); setAllListings(d.listings); }).catch(() => { setData({ listings: [], count: 0, pages: 1 }); setAllListings([]); });
+    setPage(1); setErr(null);
+    api(`/api/listings?${qs}`)
+      .then(d => { setData(d); setAllListings(d.listings); })
+      // A failed request is not an empty result. Before this, a dropped connection printed
+      // "no results for these filters" and sent the buyer off to widen a search that never ran.
+      .catch((e) => setErr(e));
   };
 
   const loadMore = () => {
@@ -178,7 +183,14 @@ export default function Browse() {
         {user && <button className="btn btn-ghost" onClick={() => setSaveOpen(true)}>{t('br.save')}</button>}
       </div>
 
-      {data === null ? <SkeletonGrid n={10} /> : data.listings.length === 0 ? (
+      {err && (
+        <div className="panel" role="alert" style={{ margin: '18px 0' }}>
+          <b>{t('list.errTitle')}</b>
+          <p style={{ margin: '6px 0 12px', color: 'var(--muted)' }}>{t('list.errHint')}</p>
+          <button className="btn btn-outline" onClick={() => load(f)}>{t('net.retry')}</button>
+        </div>
+      )}
+      {err && !data ? null : data === null ? <SkeletonGrid n={10} /> : data.listings.length === 0 ? (
         <>
           <Empty icon="🔍" text={t('br.empty')} />
           <div className="no-results-help">

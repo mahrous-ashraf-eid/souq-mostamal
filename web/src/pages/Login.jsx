@@ -12,7 +12,9 @@ const DEMO_ACCOUNTS = [
   { name: 'أدمن السوق', phone: '01000000000', pin: '0000', role: 'lg.role.admin' },
 ];
 
-export default function Login() {
+// P0-3: the same screen is reused as the gate on the publish form, so a visitor can fill all three
+// steps before being asked to sign in. With no `onDone` it behaves exactly as it always has.
+export default function Login({ onDone }) {
   const meta = useContext(MetaCtx);
   const { refreshUser } = useContext(UserCtx);
   const { lang, t } = useLang();
@@ -39,6 +41,8 @@ export default function Login() {
     setToken(data.token);
     refreshUser();
     toast(t('lg.welcome', { name: data.user?.name || '' }));
+    // inside the publish gate the caller continues the flow; from #/login the route moves as before
+    if (onDone) { onDone(data); return; }
     nav('/');
   };
 
