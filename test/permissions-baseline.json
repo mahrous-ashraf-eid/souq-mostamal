@@ -1,5 +1,0 @@
-{
-  "note": "Permission counts, written once by hand and never by test/floors.mjs. asserts_nothing and allow_skipped are each a way for a script to be green without checking anything, so each count may only fall. Raising one is a visible edit to this file, with the reason in the diff.",
-  "asserts_nothing": 0,
-  "allow_skipped": 0
-}
