@@ -1,0 +1,14 @@
+import { startServer, startChrome, session, sleep } from './harness.mjs';
+const PORT = 38207, CDP = 9317;
+const server = await startServer({ port: PORT, dataDir: '/tmp/jdata-tab2' });
+const chrome = await startChrome(CDP, '/tmp/jprofile-tab2');
+const B = `http://127.0.0.1:${PORT}`;
+const s = await session({ debugPort: CDP, width: 768, height: 1024, scale: 2, mobile: false });
+await s.evaluate(`location.href=${JSON.stringify(B + '/#/browse')}`); await sleep(3500);
+await s.shot('/downloads/fix-t-banner-before-scroll.png');
+const has = async () => s.evaluate(`!!document.querySelector('.install-bar')`);
+console.log('bar before scroll:', await has());
+await s.evaluate('window.scrollBy(0, 300)'); await sleep(900);
+console.log('bar after scroll:', await has());
+await s.shot('/downloads/fix-t-banner-after-scroll.png');
+await s.close(); chrome.kill('SIGKILL'); server.kill('SIGTERM'); process.exit(0);

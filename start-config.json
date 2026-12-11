@@ -1,0 +1,14 @@
+{
+ "name": "Souq Mostamal",
+ "port": 3700,
+ "cmd": [
+  "node",
+  "server/index.js"
+ ],
+ "install": true,
+ "minNode": [
+  22,
+  5
+ ],
+ "env": {}
+}

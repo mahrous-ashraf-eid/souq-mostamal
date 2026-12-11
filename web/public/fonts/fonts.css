@@ -1,0 +1,30 @@
+/* Noto Kufi Arabic: the faces this app actually renders, cut down to the characters it can show.
+ *
+ * Weights: 400 is body text; 600/700/800 are the only weights styles.css asks for (500 is used nowhere).
+ * Coverage: every Arabic letter the Arabic block has (users type their own titles), Arabic punctuation,
+ * Latin-1 (digits, Latin words, guillemets) and general punctuation.
+ * Dropped: the 11 colour-emoji faces (the app draws emoji as SVG icons), Kufi's symbols/emoji subset,
+ * Latin-Extended, combining marks/Greek, and the legacy Arabic Presentation Forms block (FB50-FDFF,
+ * FE70-FEFC) which modern shaping does not use.
+ * Fonts live under public/, so this one file is the whole font budget. */
+
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/noto-kufi-arabic-400-ar.woff2') format('woff2');unicode-range:U+0600-06FF, U+0750-077F, U+08E3-08FF, U+200C-200E, U+2010-2011, U+2018-201D, U+2026, U+060C, U+061B, U+061F, U+066A-066D, U+06D4;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/noto-kufi-arabic-400-lat.woff2') format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:600;font-display:swap;src:url('/fonts/noto-kufi-arabic-600-ar.woff2') format('woff2');unicode-range:U+0600-06FF, U+0750-077F, U+08E3-08FF, U+200C-200E, U+2010-2011, U+2018-201D, U+2026, U+060C, U+061B, U+061F, U+066A-066D, U+06D4;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:600;font-display:swap;src:url('/fonts/noto-kufi-arabic-600-lat.woff2') format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:700;font-display:swap;src:url('/fonts/noto-kufi-arabic-700-ar.woff2') format('woff2');unicode-range:U+0600-06FF, U+0750-077F, U+08E3-08FF, U+200C-200E, U+2010-2011, U+2018-201D, U+2026, U+060C, U+061B, U+061F, U+066A-066D, U+06D4;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:700;font-display:swap;src:url('/fonts/noto-kufi-arabic-700-lat.woff2') format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:800;font-display:swap;src:url('/fonts/noto-kufi-arabic-800-ar.woff2') format('woff2');unicode-range:U+0600-06FF, U+0750-077F, U+08E3-08FF, U+200C-200E, U+2010-2011, U+2018-201D, U+2026, U+060C, U+061B, U+061F, U+066A-066D, U+06D4;}
+@font-face{font-family:'Noto Kufi Arabic';font-style:normal;font-weight:800;font-display:swap;src:url('/fonts/noto-kufi-arabic-800-lat.woff2') format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;}
+
+/* Colour emoji: the UI puts emoji in category labels and buttons, so it needs a colour font.
+ * Only the characters the app renders are kept (86 codepoints found across web/src and server/),
+ * cut from the same Noto Color Emoji files the repo already shipped; the rest of their ~2 MB is dropped. */
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-0478dcac.woff2') format('woff2');unicode-range:U+2696, U+2764, U+1F4BB, U+1F527, U+1F680, U+1F91D;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-4e6b8212.woff2') format('woff2');unicode-range:U+1F3E0, U+1F680, U+1F697, U+1F9ED;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-551d2e9f.woff2') format('woff2');unicode-range:U+1F6A9;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-6d4fdbd0.woff2') format('woff2');unicode-range:U+2600, U+26A1, U+2728, U+2B50, U+1F319, U+1F422, U+1F43E, U+1F525;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-9173efc6.woff2') format('woff2');unicode-range:U+2696, U+2699, U+270F, U+1F3F7, U+1F455, U+1F4A1, U+1F4B0, U+1F4B5, U+1F4BB, U+1F4BE, U+1F4C4-1F4C5, U+1F4C8-1F4CA, U+1F4CD, U+1F4D8, U+1F4E4, U+1F4E6, U+1F4F1, U+1F50D-1F50E, U+1F511-1F512, U+1F514, U+1F517, U+1F527, U+1F550, U+1F5D1, U+1F6CB, U+1F6CD, U+1F6D2, U+1F6E0-1F6E1, U+1F9F0, U+1F9F8-1F9FA;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-d59c60de.woff2') format('woff2');unicode-range:U+26A0, U+26AA, U+2705, U+2714, U+274C, U+2764, U+2795, U+1F195, U+1F441, U+1F4AC, U+1F4F6, U+1F501, U+1F504, U+1F6AB, U+1F7E2, U+1F90D;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-e192a3ac.woff2') format('woff2');unicode-range:U+26BD, U+1F389, U+1F3AF, U+1F4F7-1F4F8;}
+@font-face{font-family:'Noto Color Emoji';font-style:normal;font-weight:400;font-display:swap;src:url('/fonts/emoji-ffb21cbc.woff2') format('woff2');unicode-range:U+26A1, U+2728, U+2764, U+2B50, U+1F389, U+1F440-1F441, U+1F44B, U+1F464, U+1F525, U+1F604, U+1F609, U+1F615, U+1F90D, U+1F916, U+1F91D;}

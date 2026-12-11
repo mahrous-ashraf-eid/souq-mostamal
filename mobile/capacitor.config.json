@@ -1,0 +1,9 @@
+{
+  "appId": "eg.souq.mostamal",
+  "appName": "سوق المستعمل",
+  "webDir": "www",
+  "backgroundColor": "#f4f0e6",
+  "server": { "url": "https://CHANGE-ME.example.com", "androidScheme": "https", "cleartext": false },
+  "android": { "allowMixedContent": false },
+  "ios": { "contentInset": "always" }
+}

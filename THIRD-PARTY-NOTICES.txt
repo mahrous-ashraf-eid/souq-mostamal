@@ -1,0 +1,44 @@
+سوق المستعمل — إشعارات الطرف الثالث
+Souq Mostamal — Third-Party Notices
+=====================================
+
+التطبيق ده بيستخدم مكونات مفتوحة المصدر. دي الإشعارات المطلوبة بتراخيصها.
+This application uses open-source components. Their required notices are below.
+
+---------------------------------------------------------------------
+1) libvips (جوه sharp) — رخصة LGPL-3.0
+---------------------------------------------------------------------
+معالجة الصور بتتعمل بمكتبة sharp، والنسخ الجاهزة منها بتيجي ومعاها مكتبة
+libvips مبنية جاهز. libvips مرخّصة تحت GNU Lesser General Public License
+الإصدار 3.0 (LGPL-3.0).
+
+- نص الرخصة: https://www.gnu.org/licenses/lgpl-3.0.txt
+- كود المصدر: https://github.com/libvips/libvips
+
+بموجب LGPL-3.0: المكتبة دي قابلة للاستبدال. sharp من ساعتها مرخّصة
+Apache-2.0 وبتستخدم libvips كمكتبة مشتركة (shared library) منفصلة،
+فمينفع تشيل النسخة الجاهزة وتبني sharp على نسخة libvips من عندك
+(مثلًا نسخة النظام). التعليمات الرسمية:
+https://sharp.pixelplumbing.com/install/#custom-libvips
+
+Image processing uses sharp, whose prebuilt builds bundle libvips.
+libvips is licensed under the GNU Lesser General Public License v3.0
+(LGPL-3.0). As required: the library is replaceable — sharp itself is
+Apache-2.0 and links libvips as a separate shared library, so you may
+swap the bundled copy for your own libvips build (e.g. the system one).
+License: https://www.gnu.org/licenses/lgpl-3.0.txt
+Source:  https://github.com/libvips/libvips
+How to replace: https://sharp.pixelplumbing.com/install/#custom-libvips
+
+---------------------------------------------------------------------
+2) باقي الاعتماديات (رخص permissive)
+---------------------------------------------------------------------
+- sharp           — Apache-2.0  https://github.com/lovell/sharp
+- express         — MIT         https://github.com/expressjs/express
+- better-sqlite3  — MIT         https://github.com/WiseLibs/better-sqlite3
+- compression     — MIT         https://github.com/expressjs/compression
+
+نصوص رخص MIT وApache-2.0 موجودة في مجلد node_modules جنب كل حزمة
+(ملف LICENSE) وبتتوزع مع التثبيت.
+MIT/Apache-2.0 license texts ship inside node_modules next to each
+package (LICENSE file).

@@ -1,0 +1,769 @@
+{
+  "version": 1,
+  "note": "One list of every script in the suite. tier=required blocks a merge; tier=quarantine still runs and still reports, but a failure there does not block (see quarantine.reason/owner/exit_by).",
+  "scripts": [
+    {
+      "path": "test/demo-guard.cjs",
+      "tier": "required",
+      "area": "demo-guard"
+    },
+    {
+      "path": "test/guards.mjs",
+      "tier": "required",
+      "area": "meta",
+      "protocol": 1,
+      "assertions": 60
+    },
+    {
+      "path": "test/hooks-order.mjs",
+      "tier": "required",
+      "area": "ui",
+      "assertions": 4
+    },
+    {
+      "path": "test/housekeeping.cjs",
+      "tier": "required",
+      "area": "housekeeping"
+    },
+    {
+      "path": "test/paging-edge.js",
+      "tier": "required",
+      "area": "api-hardening"
+    },
+    {
+      "path": "test/prod-seed.cjs",
+      "tier": "required",
+      "area": "prod-seed"
+    },
+    {
+      "path": "test/run.js",
+      "tier": "required",
+      "area": "api-core",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 341
+    },
+    {
+      "path": "test/security-hardening.js",
+      "tier": "required",
+      "area": "api-hardening"
+    },
+    {
+      "path": "tests/a11y-sweep.mjs",
+      "tier": "required",
+      "area": "ui"
+    },
+    {
+      "path": "tests/account.test.mjs",
+      "tier": "required",
+      "area": "profile",
+      "assertions": 11,
+      "protocol": 1
+    },
+    {
+      "path": "tests/admin-audit-2fa.test.mjs",
+      "tier": "required",
+      "area": "admin"
+    },
+    {
+      "path": "tests/admin-counters.mjs",
+      "tier": "required",
+      "area": "ui"
+    },
+    {
+      "path": "tests/analytics-shots.mjs",
+      "tier": "required",
+      "area": "ui"
+    },
+    {
+      "path": "tests/analytics.test.mjs",
+      "tier": "required",
+      "area": "admin",
+      "protocol": 1,
+      "assertions": 9
+    },
+    {
+      "path": "tests/auth-enumeration.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "protocol": 1,
+      "assertions": 21
+    },
+    {
+      "path": "tests/auth-hash-load-all-routes.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "protocol": 1,
+      "assertions": 2
+    },
+    {
+      "path": "tests/auth-ip-limit.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "protocol": 1,
+      "assertions": 7
+    },
+    {
+      "path": "tests/auth-load.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "protocol": 1,
+      "assertions": 7
+    },
+    {
+      "path": "tests/auth-otp-clears-lock.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "protocol": 1,
+      "assertions": 10
+    },
+    {
+      "path": "tests/backup.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/chat-authz.test.mjs",
+      "tier": "required",
+      "area": "messaging",
+      "assertions": 20
+    },
+    {
+      "path": "tests/chat-upload.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 17
+    },
+    {
+      "path": "tests/config-bind.test.mjs",
+      "tier": "required",
+      "protocol": 1,
+      "assertions": 11
+    },
+    {
+      "path": "tests/counter-offer.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 12
+    },
+    {
+      "path": "tests/counter-buttons.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 13
+    },
+    {
+      "path": "tests/critical-chain.test.mjs",
+      "tier": "required",
+      "area": "listings",
+      "protocol": 1,
+      "assertions": 14
+    },
+    {
+      "path": "tests/dashboard-numbers.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 18
+    },
+    {
+      "path": "tests/day-boundary.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": 1,
+      "assertions": 1
+    },
+    {
+      "path": "tests/defaults.test.mjs",
+      "tier": "required",
+      "protocol": 1,
+      "assertions": 21
+    },
+    {
+      "path": "tests/demo-clear.test.mjs",
+      "tier": "required",
+      "area": "admin-danger"
+    },
+    {
+      "path": "tests/export.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": 1,
+      "assertions": 6
+    },
+    {
+      "path": "tests/format.test.mjs",
+      "tier": "required",
+      "area": "i18n",
+      "protocol": "tap",
+      "cases": 9
+    },
+    {
+      "path": "tests/fts-definition-consistency.test.mjs",
+      "tier": "required",
+      "area": "search",
+      "protocol": "tap",
+      "cases": 5
+    },
+    {
+      "path": "tests/fts-index-integrity.test.mjs",
+      "tier": "required",
+      "area": "search",
+      "protocol": "tap",
+      "cases": 8
+    },
+    {
+      "path": "tests/fts-lifecycle.test.mjs",
+      "tier": "required",
+      "area": "search"
+    },
+    {
+      "path": "tests/fts-tokenizer-conversion.test.mjs",
+      "tier": "required",
+      "area": "search",
+      "protocol": "tap",
+      "cases": 9
+    },
+    {
+      "path": "tests/fts-trigger-depth.test.mjs",
+      "tier": "required",
+      "area": "db",
+      "protocol": "tap",
+      "cases": 7
+    },
+    {
+      "path": "tests/fts-trigger-equivalence.test.mjs",
+      "tier": "required",
+      "area": "db",
+      "protocol": "tap",
+      "cases": 5
+    },
+    {
+      "path": "tests/gate-formats.test.mjs",
+      "tier": "required",
+      "protocol": 1,
+      "assertions": 89
+    },
+    {
+      "path": "tests/gate-tap.test.mjs",
+      "tier": "required",
+      "protocol": 1,
+      "assertions": 30
+    },
+    {
+      "path": "tests/guest-publish.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 18
+    },
+    {
+      "path": "tests/import-graph.test.mjs",
+      "tier": "required",
+      "area": "arch",
+      "protocol": "tap",
+      "cases": 3
+    },
+    {
+      "path": "tests/load-error.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 9
+    },
+    {
+      "path": "tests/m26-handover-fixture.test.mjs",
+      "tier": "required",
+      "area": "migrations",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/m27-legacy-counter.test.mjs",
+      "tier": "required",
+      "area": "migrations",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/m28-sold-at.test.mjs",
+      "tier": "required",
+      "area": "migrations",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/sale-chain-legacy-price.test.mjs",
+      "tier": "required",
+      "area": "migrations",
+      "protocol": "tap",
+      "cases": 11
+    },
+    {
+      "path": "tests/media-inventory.test.mjs",
+      "tier": "required",
+      "area": "media"
+    },
+    {
+      "path": "tests/meili.test.mjs",
+      "tier": "required",
+      "area": "listings",
+      "protocol": "tap",
+      "cases": 2
+    },
+    {
+      "path": "tests/messaging.test.mjs",
+      "tier": "required",
+      "area": "messaging",
+      "protocol": "tap",
+      "cases": 19
+    },
+    {
+      "path": "tests/migration-upgrade.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": "tap",
+      "cases": 9
+    },
+    {
+      "path": "tests/migrations.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": "tap",
+      "cases": 17
+    },
+    {
+      "path": "tests/mobile-api.test.mjs",
+      "tier": "required",
+      "area": "mobile-api",
+      "assertions": 39
+    },
+    {
+      "path": "tests/mobile-otp.test.mjs",
+      "tier": "required",
+      "area": "mobile-api",
+      "assertions": 37
+    },
+    {
+      "path": "tests/mobile-refresh.test.mjs",
+      "tier": "quarantine",
+      "area": "mobile-api",
+      "quarantine": {
+        "reason": "it compiles mobile/rn/src/api.ts, which needs the app's own node_modules; the verify job installs server deps only. The same file now runs in the CI `mobile` job via `npm test` (added 10 Dec), so this is not the only coverage - it is the duplicate that keeps the server gate honest",
+        "owner": "frontend",
+        "exit_by": "2026-12-13",
+        "fix": "delete it once the mobile job has been green for a week; the four app tests run there and cover the same refresh path"
+      }
+    },
+    {
+      "path": "tests/money-columns.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": "tap",
+      "cases": 3
+    },
+    {
+      "path": "tests/money-decisions.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 17
+    },
+    {
+      "path": "tests/money-fraction-drift.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 6
+    },
+    {
+      "path": "tests/money-guards.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "assertions": 17
+    },
+    {
+      "path": "tests/money-unit.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 30
+    },
+    {
+      "path": "tests/nginx-spec.test.mjs",
+      "tier": "required",
+      "area": "config",
+      "protocol": "tap",
+      "cases": 7
+    },
+    {
+      "path": "tests/no-demo-code.test.mjs",
+      "tier": "required",
+      "area": "guards",
+      "protocol": 1,
+      "assertions": 7
+    },
+    {
+      "path": "tests/notfound.test.mjs",
+      "tier": "required",
+      "area": "ui"
+    },
+    {
+      "path": "tests/offer-handover.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 29
+    },
+    {
+      "path": "tests/on-conflict-targets.test.mjs",
+      "tier": "required",
+      "area": "db",
+      "protocol": "tap",
+      "cases": 3
+    },
+    {
+      "path": "tests/p0-hardening.test.mjs",
+      "tier": "required",
+      "area": "hardening",
+      "assertions": 8
+    },
+    {
+      "path": "tests/paymob-settle.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": "tap",
+      "cases": 10
+    },
+    {
+      "path": "tests/paymob.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": "tap",
+      "cases": 3
+    },
+    {
+      "path": "tests/post-errors.test.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": "tap",
+      "cases": 20
+    },
+    {
+      "path": "tests/post-queue-guards.test.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": "tap",
+      "cases": 5
+    },
+    {
+      "path": "tests/post-types.test.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": "tap",
+      "cases": 7
+    },
+    {
+      "path": "tests/post-types.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 6
+    },
+    {
+      "path": "tests/post-upload.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 26
+    },
+    {
+      "path": "tests/profile-notify.test.mjs",
+      "tier": "required",
+      "area": "profile"
+    },
+    {
+      "path": "tests/push.test.mjs",
+      "tier": "required",
+      "area": "notifications"
+    },
+    {
+      "path": "tests/ratelimit-guard.test.mjs",
+      "tier": "required",
+      "area": "abuse",
+      "assertions": 10,
+      "protocol": 1
+    },
+    {
+      "path": "tests/recovery.test.mjs",
+      "tier": "required",
+      "area": "auth-recovery",
+      "assertions": 18
+    },
+    {
+      "path": "tests/redteam-souq.mjs",
+      "tier": "required",
+      "area": "abuse",
+      "assertions": 76
+    },
+    {
+      "path": "tests/redteam-souq2.mjs",
+      "tier": "required",
+      "area": "abuse",
+      "assertions": 54
+    },
+    {
+      "path": "tests/redteam-souq3.mjs",
+      "tier": "required",
+      "area": "abuse",
+      "assertions": 43
+    },
+    {
+      "path": "tests/refresh.test.mjs",
+      "tier": "required",
+      "area": "auth-tokens",
+      "assertions": 26
+    },
+    {
+      "path": "tests/register-ownership.test.mjs",
+      "tier": "required",
+      "area": "auth",
+      "assertions": 14
+    },
+    {
+      "path": "tests/rent-total.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 9
+    },
+    {
+      "path": "tests/report-journey.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 38
+    },
+    {
+      "path": "tests/retention.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": "tap",
+      "cases": 6
+    },
+    {
+      "path": "tests/revenue-agreed-price.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 10
+    },
+    {
+      "path": "tests/risky-card.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 7
+    },
+    {
+      "path": "tests/risky-compare-chat.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 7
+    },
+    {
+      "path": "tests/risky-surfaces.test.mjs",
+      "tier": "required",
+      "area": "flags",
+      "protocol": 1,
+      "assertions": 14
+    },
+    {
+      "path": "tests/sale-record.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": 1,
+      "assertions": 23
+    },
+    {
+      "path": "tests/schema-integrity.test.mjs",
+      "tier": "required",
+      "area": "schema",
+      "protocol": "tap",
+      "cases": 11
+    },
+    {
+      "path": "tests/search-index.test.mjs",
+      "tier": "required",
+      "area": "search",
+      "protocol": 1,
+      "assertions": 22
+    },
+    {
+      "path": "tests/search-like-inventory.test.mjs",
+      "tier": "required",
+      "area": "search"
+    },
+    {
+      "path": "tests/security-hardening.test.mjs",
+      "tier": "required",
+      "area": "hardening",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/seed-rent-guard.test.mjs",
+      "tier": "required",
+      "area": "data",
+      "protocol": "tap",
+      "cases": 4
+    },
+    {
+      "path": "tests/seller-journey.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 25
+    },
+    {
+      "path": "tests/seller-profile.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 18
+    },
+    {
+      "path": "tests/soft-delete-live.test.mjs",
+      "tier": "required",
+      "area": "listings",
+      "assertions": 28
+    },
+    {
+      "path": "tests/soft-delete.test.mjs",
+      "tier": "required",
+      "area": "listings",
+      "assertions": 20
+    },
+    {
+      "path": "tests/spend-store.test.mjs",
+      "tier": "required",
+      "area": "money",
+      "protocol": "tap",
+      "cases": 6
+    },
+    {
+      "path": "tests/stale.test.mjs",
+      "tier": "required",
+      "area": "listings",
+      "protocol": 1,
+      "assertions": 5
+    },
+    {
+      "path": "tests/suite-coverage.test.mjs",
+      "tier": "required",
+      "area": "meta",
+      "protocol": 1,
+      "assertions": 33
+    },
+    {
+      "path": "tests/symbolic-abuse.test.mjs",
+      "tier": "required",
+      "area": "symbolic",
+      "assertions": 20
+    },
+    {
+      "path": "tests/symbolic-handover.test.mjs",
+      "tier": "required",
+      "area": "symbolic",
+      "assertions": 22
+    },
+    {
+      "path": "tests/toast-dismiss.ui.mjs",
+      "tier": "required",
+      "area": "ui",
+      "needs_dist": 1,
+      "protocol": 1,
+      "assertions": 6
+    },
+    {
+      "path": "tests/type-change-review.test.mjs",
+      "tier": "required",
+      "area": "admin"
+    },
+    {
+      "path": "tests/ui-recovery.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 10
+    },
+    {
+      "path": "tests/ui-sweep.mjs",
+      "tier": "required",
+      "area": "ui",
+      "protocol": 1,
+      "assertions": 12
+    },
+    {
+      "path": "tests/upload-guards.test.mjs",
+      "tier": "required",
+      "area": "uploads",
+      "assertions": 27
+    },
+    {
+      "path": "tests/upload-security.test.mjs",
+      "tier": "required",
+      "area": "uploads",
+      "assertions": 58
+    },
+    {
+      "path": "tests/wa-webhook.test.mjs",
+      "tier": "required",
+      "area": "messaging",
+      "assertions": 9
+    },
+    {
+      "path": "tests/wanted-wildcard-and-empty-q.test.mjs",
+      "tier": "required",
+      "area": "search"
+    },
+    {
+      "path": "tests/sale-cycle.test.mjs",
+      "protocol": 1,
+      "assertions": 60,
+      "tier": "required",
+      "area": "sales"
+    },
+    {
+      "path": "tests/stale-page.ui.mjs",
+      "tier": "required",
+      "area": "sales",
+      "protocol": 1,
+      "assertions": 17
+    },
+    {
+      "path": "tests/my-offers-sold.ui.mjs",
+      "tier": "required",
+      "area": "sales",
+      "protocol": 1,
+      "assertions": 10
+    },
+    {
+      "path": "tests/wanted-offers.test.mjs",
+      "tier": "required",
+      "area": "wanted",
+      "assertions": 16,
+      "protocol": 1
+    }
+  ]
+}
